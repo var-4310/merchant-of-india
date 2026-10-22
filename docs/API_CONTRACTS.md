@@ -171,14 +171,23 @@ export interface Quotation {
 }
 ```
 
-### 2.5 Contact Unlocking / Privacy Shield (A3 + A4)
+### 2.5 Contact Unlocking / Privacy Shield (A3 + A4) — implemented
+Private contact details (seller phone/WhatsApp/email, buyer phone, raw message identities) are **never rendered without an authorized server session**. Shielding happens server-side in every payload — there is deliberately no standalone "reveal" endpoint to hit; the authed read IS the unlock.
+
+Implemented mask semantics (`maskSellerContact`, applied API-wide):
+- Every contact-bearing payload carries `contactShielded: true | false`.
+- Unauthenticated view: masked form `+91 98••• •••••`, full commercial data (amounts, GST, terms, business name) stays usable.
+- **Raw seller contact returned only to:** (a) a buyer session owning the parent RFQ/listing, (b) the quoting business reading its own bid, (c) ADMIN/STAFF sessions. Competing sellers and foreign sessions always receive the masked form.
+- **Raw buyer contact returned only to:** the owning buyer on their own requirements, or ADMIN/STAFF.
+- **All write endpoints in the live-database (`postgres`) posture require an authenticated session** — cookie-less writes receive `401 UNAUTHORIZED`. The interactive preview posture (in-memory adapter, non-production) resolves cookie-less requests to the designated demo buyer per the adapter contract (`getActiveDataAdapter()`, see `docs/DECISIONS.md` ADR-005/ADR-006).
+
 ```typescript
-export interface SellerContactDetails {
-  phone: string;
+export interface ShieldedContact {
+  phone: string;          // raw or masked `+91 98••• •••••` per authorization
   whatsapp?: string;
-  email: string;
-  contactPerson: string;
-  revealedAt: string;
+  email?: string;
+  contactShielded: boolean;
 }
 ```
-*Rule: Private contact details are never rendered without a verified server session (`POST /api/v1/sellers/:id/reveal-contact`).*
+
+*Phase-2 refinement (planned): `POST /api/v1/sellers/:id/reveal-contact` will additionally record explicit unlock events in `AuditLog` and increment seller lead counters; the current authed-GET authorization delivers equivalent semantics and is pinned by the regression suite.*
