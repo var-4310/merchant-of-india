@@ -87,6 +87,32 @@ function sellerSelfCookie(): string {
   return `mo_session=${token}`;
 }
 
+/**
+ * [ADR-008] PG-truthful seller session: the session user id is the seeded DB
+ * OWNER of biz-bharat-fasteners (business_profiles.userId === "usr_biz-bharat-
+ * fasteners"), so the ownership-validated seller-identity claim holds in
+ * postgres mode (used by the 8f.7 session-wins attribution probe).
+ */
+function bharatOwnerCookie(): string {
+  const token = createSessionToken({
+    id: "usr_biz-bharat-fasteners",
+    phoneNumber: "+919814012345",
+    fullName: "Harpreet Singh",
+    role: "SELLER",
+    businessId: "biz-bharat-fasteners",
+  });
+  return `mo_session=${token}`;
+}
+
+/** Browser-safe RFQ-feed row after the ADR-008 buyer shield (8f.7 probes). */
+interface ShieldedRfqProbeRow {
+  id: string;
+  buyerId: string;
+  buyerName: string;
+  buyerPhone: string;
+  contactShielded: boolean;
+}
+
 function routeGetRequest(cookie?: string): NextRequest {
   return new NextRequest("http://localhost:3000/api/quotations", {
     ...(cookie ? { headers: { cookie } } : {}),
@@ -559,6 +585,144 @@ async function runTestSuite() {
     else RUNTIME_ENV.DATA_ADAPTER = ambientDataAdapter;
   }
 
+  // 6h. [ADR-008 — A5 shield hardening D1/D2] Demo-adapter write-response
+  // parity: POST/PATCH responses on the quotation engine and the RFQ
+  // INSERT response must travel through the exact same F-001 payload builder
+  // the GET feeds use (owner-of-RFQ / quoting-business / ADMIN-STAFF unlock;
+  // every other caller masked). The postgres counterparts of these probes run
+  // against the live tables in the 8f battery.
+  console.log("[TEST 6h] Testing ADR-008 write-response shielding (demo adapter)...");
+  snap = snapshotStores();
+  const ambientDataAdapter6h = RUNTIME_ENV.DATA_ADAPTER;
+  RUNTIME_ENV.DATA_ADAPTER = "local-fallback";
+  try {
+    const rfqRoute6h = await import("../../src/app/api/rfq/route");
+
+    function rfqPostRequest(body: unknown, cookie?: string) {
+      return new NextRequest("http://localhost:3000/api/rfq", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(cookie ? { cookie } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+    }
+
+    interface RfqPayloadRow {
+      id: string;
+      buyerId: string;
+      buyerName: string;
+      buyerPhone: string;
+      contactShielded: boolean;
+    }
+
+    // [D2] RFQ INSERT response — the demo poster (visitor with no cookie)
+    // holds no authorized session for the guest-owned row: shielded.
+    const guestRow = ((await (await rfqRoute6h.POST(
+      rfqPostRequest({
+        title: "6h shield probe — anonymous poster row",
+        description: "ADR-008 demo battery",
+        quantity: 1,
+        unit: "units",
+        deliveryPincode: "110001",
+      })
+    )).json()).data as RfqPayloadRow);
+    assert.strictEqual(guestRow.contactShielded, true, "Cookie-less demo RFQ POST response must arrive shielded");
+    assert.strictEqual(guestRow.buyerPhone, "+91 98••• •••••", "Anonymous INSERT response carries the masked shield form");
+
+    // [D2] An authenticated poster owns the row they create: raw contact
+    // unlocked on the INSERT response (same rule as the GET feed).
+    const ownerDemoRfq = ((await (await rfqRoute6h.POST(
+      rfqPostRequest({
+        title: "6h shield probe — owner poster row",
+        description: "ADR-008 demo battery",
+        quantity: 2,
+        unit: "units",
+        deliveryPincode: "110001",
+      }, ownerCookie())
+    )).json()).data as RfqPayloadRow);
+    assert.strictEqual(ownerDemoRfq.contactShielded, false, "The creating buyer owns their INSERT response row");
+    assert.strictEqual(ownerDemoRfq.buyerPhone, "+919811122233", "Owner keeps raw buyer contact on their own row");
+    assert.strictEqual(ownerDemoRfq.buyerName, "Rajiv Sharma", "Buyer identity context necessarily stays public");
+
+    // [D2] Demo GET feed mirrors the identity rules: the attacker session may
+    // not harvest the rows above, the owner may read their own.
+    const attackerFeed6h = ((await (await rfqRoute6h.GET(
+      new NextRequest("http://localhost:3000/api/rfq", { headers: { cookie: attackerCookie() } })
+    )).json()).data as RfqPayloadRow[]);
+    assert.ok(
+      attackerFeed6h.every((row) => row.contactShielded === true && row.buyerPhone === "+91 98••• •••••"),
+      "Foreign sessions must see every seeded/demo RFQ row masked"
+    );
+    assert.ok(
+      attackerFeed6h.every((row) => !row.buyerPhone.includes("981122233"),),
+      "The demo buyer's raw phone must never leak to a foreign session"
+    );
+
+    const ownerFeed6h = ((await (await rfqRoute6h.GET(
+      new NextRequest("http://localhost:3000/api/rfq", { headers: { cookie: ownerCookie() } })
+    )).json()).data as RfqPayloadRow[]);
+    const ownerOwnRows6h = ownerFeed6h.filter((row) => row.buyerId === "usr_buyer_delhi");
+    assert.ok(ownerOwnRows6h.length >= 3, "The demo buyer owns the seeded rows plus their 6h probe row");
+    assert.ok(
+      ownerOwnRows6h.every((row) => row.contactShielded === false && row.buyerPhone === "+919811122233"),
+      "The owning buyer must see raw contact on all of their own requirement rows"
+    );
+    const foreignRowForOwner = ownerFeed6h.find((row) => row.buyerId !== "usr_buyer_delhi")!;
+    assert.strictEqual(foreignRowForOwner.contactShielded, true, "Foreign rows stay masked even for a sessioned owner");
+
+    // [D1] Demo quotation POST response — a foreign session submitting a bid
+    // (naming any business) stays masked; the requirement owner posting stays
+    // unmasked, consistent with their GET feed.
+    const foreignDemoBid = ((await (await POST(
+      new NextRequest("http://localhost:3000/api/quotations", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: attackerCookie() },
+        body: JSON.stringify({
+          requirementId: "rfq-101",
+          sellerBusinessName: "6h Foreign Bid Co.",
+          quoteAmount: 20000,
+          gstRate: 18,
+          terms: "6h foreign probe",
+        }),
+      })
+    )).json()).data as QuotationPayloadRow);
+    assert.strictEqual(foreignDemoBid.contactShielded, true, "Foreign-session demo bid response must be shielded");
+    assert.strictEqual(foreignDemoBid.sellerPhone, "+91 98••• •••••", "Foreign bid responses only ever carry the masked shield form");
+    // Demo row ids are ms-stamped; space the two bids so their ids cannot
+    // collide (the PATCH below keys on the owner bid's id).
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    const ownerDemoBid = ((await (await POST(
+      new NextRequest("http://localhost:3000/api/quotations", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: ownerCookie() },
+        body: JSON.stringify({
+          requirementId: "rfq-101",
+          sellerBusinessName: "6h Owner Bid Co.",
+          quoteAmount: 21000,
+          gstRate: 18,
+          terms: "6h owner probe",
+        }),
+      })
+    )).json()).data as QuotationPayloadRow);
+    assert.strictEqual(ownerDemoBid.contactShielded, false, "The RFQ owner stays unlocked for their own feed (ADR-008 §2, GET-consistency)");
+    assert.strictEqual(ownerDemoBid.sellerPhone, "+91-Seller", "Owner unlock preserves the demo placeholder — owned rows are unmasked");
+
+    // [D1] Demo PATCH decision response — the owner unlocking a quotation
+    // stays consistent with their GET feed (unmasked + shield flag present).
+    const demoAward = await PATCH(patchRequest({ quotationId: ownerDemoBid.id, status: "ACCEPTED" }, ownerCookie()));
+    assert.strictEqual(demoAward.status, 200);
+    const demoAwardJson = await demoAward.json();
+    assert.strictEqual(demoAwardJson.data.quotation.contactShielded, false, "Owner-award response stays builder-governed and unmasked for the owner");
+    assert.strictEqual(demoAwardJson.data.quotation.sellerPhone, "+91-Seller");
+    assert.strictEqual(demoAwardJson.data.requirement.status, "ACCEPTED", "Award lifecycle contract unchanged by the shielding pass");
+  } finally {
+    restoreStores(snap);
+    if (ambientDataAdapter6h === undefined) delete RUNTIME_ENV.DATA_ADAPTER;
+    else RUNTIME_ENV.DATA_ADAPTER = ambientDataAdapter6h;
+  }
+
   // 7. Test A1 Database Layer Integrity & Seeder Counts
   console.log("[TEST 8/9] Testing A1 Database Layer & Seeder Relational Integrity...");
   const { prisma } = await import("../../src/lib/db");
@@ -856,7 +1020,11 @@ async function runTestSuite() {
       assert.strictEqual(duplicateRes.status, 409);
       assert.strictEqual((await duplicateRes.json()).error.code, "DUPLICATE_QUOTATION");
 
-      // A different business may still bid on the same requirement.
+      // A different business may still bid on the same requirement. [ADR-008]
+      // carries this probe with a REAL seller session (anonymous submissions
+      // are now refused 401 — the D3 registered-buyer gate); Bharat's
+      // ownership-validated session attributes the bid truthfully via its own
+      // business profile.
       const secondRes = await quotationsRoute.POST(
         pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
           requirementId: probeRfq.id,
@@ -865,7 +1033,7 @@ async function runTestSuite() {
           quoteAmount: 39000,
           gstRate: 18,
           terms: "Second-bid probe",
-        })
+        }, bharatOwnerCookie())
       );
       assert.strictEqual(secondRes.status, 200, "A second distinct business may bid");
       const secondQuote = (await secondRes.json()).data as QuotationItem;
@@ -1013,6 +1181,218 @@ async function runTestSuite() {
       );
       assert.strictEqual(unknownRfqBid.status, 404);
       assert.strictEqual((await unknownRfqBid.json()).error.code, "NOT_FOUND");
+
+      // ============ 8f.7 [ADR-008] Contact-shield regression battery ==========
+      // D1: quotation POST/PATCH responses route through the F-001 mask pass,
+      // with seller attribution validated server-side (session ownership).
+      // D2: RFQ feed + INSERT responses mask buyer contact for every
+      // unauthorized session. D3: cookie-less quotation POST is 401 (no write).
+      // All probe ids land in the shared sweep arrays of this battery.
+      const shieldRfqRes = await rfqRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/rfq", "POST", {
+          title: "A5 contact-shield probe — insulated air duct panels",
+          categorySlug: "industrial-machinery-tools",
+          categoryName: "Industrial Machinery & Tools",
+          description: "D1/D2/D3 regression probe RFQ (ADR-008).",
+          quantity: 12,
+          unit: "units",
+          deliveryPincode: "110001",
+          deliveryCity: "New Delhi",
+          deliveryState: "Delhi",
+        }, ownerCookie())
+      );
+      assert.strictEqual(shieldRfqRes.status, 200, "Shield-probe RFQ must be creatable by the sessioned owner");
+      const shieldRfq = (await shieldRfqRes.json()).data as ShieldedRfqProbeRow;
+      probeRfqIds.push(shieldRfq.id);
+
+      // [D2] INSERT response — the creating buyer owns the row: raw contact.
+      assert.strictEqual(shieldRfq.contactShielded, false, "Owner INSERT response is builder-governed and unmasked");
+      assert.strictEqual(shieldRfq.buyerPhone, "+919811122233", "Owner keeps raw buyer contact on their own INSERT response");
+      assert.strictEqual(shieldRfq.buyerName, "Rajiv Sharma (Precision Tools Pvt Ltd)", "Buyer name stays public");
+
+      // [D2] Anonymous feed — masked buyer phone on every exposed row,
+      // shielded flag vocabulary, buyer name still public for matching.
+      const anonShieldFeed = await rfqRoute.GET();
+      const anonShieldRows = (await anonShieldFeed.json()).data as ShieldedRfqProbeRow[];
+      const anonShieldRow = anonShieldRows.find((r) => r.id === shieldRfq.id)!;
+      assert.strictEqual(anonShieldRow.contactShielded, true, "Anonymous RFQ feed rows must carry the shield");
+      assert.strictEqual(anonShieldRow.buyerPhone, "+91 98••• •••••", "Anonymous RFQ feed must carry the masked buyer phone");
+      assert.ok(!anonShieldRow.buyerPhone.includes("981122233"), "Raw buyer phone must never leak to anonymous callers");
+      assert.strictEqual(anonShieldRow.buyerName, "Rajiv Sharma (Precision Tools Pvt Ltd)", "Buyer name stays public on masked rows");
+      const anonSeedRow = anonShieldRows.find((r) => r.id === "rfq-101")!;
+      assert.strictEqual(anonSeedRow.contactShielded, true, "Seeded public feed rows mask too");
+      assert.ok(!anonSeedRow.buyerPhone.includes("981122233"), "Seeded buyer PII stays shielded on the anonymous feed");
+
+      // [D2] Foreign session — masked (seller-matching visibility: sellers see
+      // the masked buyer phone until they are in direct contact).
+      const foreignShieldFeed = await rfqRoute.GET(
+        new NextRequest("http://localhost:3000/api/rfq", { headers: { cookie: attackerCookie() } })
+      );
+      const foreignShieldRow = ((await foreignShieldFeed.json()).data as ShieldedRfqProbeRow[]).find(
+        (r) => r.id === shieldRfq.id
+      )!;
+      assert.strictEqual(foreignShieldRow.contactShielded, true, "Foreign sessions never unlock buyer contact");
+      assert.ok(!foreignShieldRow.buyerPhone.includes("981122233"), "Foreign session cannot harvest the buyer phone");
+
+      // [D2] Owning buyer session — own rows raw.
+      const ownerShieldFeed = await rfqRoute.GET(
+        new NextRequest("http://localhost:3000/api/rfq", { headers: { cookie: ownerCookie() } })
+      );
+      const ownerShieldRow = ((await ownerShieldFeed.json()).data as ShieldedRfqProbeRow[]).find(
+        (r) => r.id === shieldRfq.id
+      )!;
+      assert.strictEqual(ownerShieldRow.contactShielded, false, "The owning buyer sees their own RFQ unmasked");
+      assert.strictEqual(ownerShieldRow.buyerPhone, "+919811122233", "Owner sees their own raw buyer phone");
+
+      // [D2] ADMIN/STAFF — full raw visibility across rows.
+      const adminShieldFeed = await rfqRoute.GET(
+        new NextRequest("http://localhost:3000/api/rfq", { headers: { cookie: adminCookie() } })
+      );
+      const adminShieldRow = ((await adminShieldFeed.json()).data as ShieldedRfqProbeRow[]).find(
+        (r) => r.id === shieldRfq.id
+      )!;
+      assert.strictEqual(adminShieldRow.contactShielded, false, "ADMIN sessions see raw buyer contact");
+      assert.strictEqual(adminShieldRow.buyerPhone, "+919811122233", "ADMIN sessions receive the raw phone");
+
+      // [D3] Cookie-less quotation POST against an OPEN requirement must be
+      // refused 401 UNAUTHORIZED with ZERO writes (no quotesCount bump, no
+      // lifecycle advance, no DB quotation row, no notifications).
+      const quotesBeforeD3 = await pgDb.prisma.quotation.count();
+      const shieldRfqBeforeD3 = await pgDb.prisma.buyRequirement.findUnique({ where: { id: shieldRfq.id } });
+      assert.strictEqual(shieldRfqBeforeD3!.quotesCount, 0, "Baseline before the anonymous-probe check");
+      const anonShieldBid = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: shieldRfq.id,
+          sellerBusinessId: "biz-deccan-paper",
+          sellerBusinessName: "Deccan Paper Crafts & Packaging",
+          quoteAmount: 44000,
+          gstRate: 18,
+          terms: "Anonymous probe — must be refused",
+        })
+      );
+      assert.strictEqual(anonShieldBid.status, 401, "Cookie-less quotation POST must be 401 in postgres mode (ADR-008)");
+      assert.strictEqual((await anonShieldBid.json()).error.code, "UNAUTHORIZED");
+      const shieldRfqAfterD3 = await pgDb.prisma.buyRequirement.findUnique({ where: { id: shieldRfq.id } });
+      assert.strictEqual(shieldRfqAfterD3!.quotesCount, 0, "The anonymous refusal must not increment quotesCount");
+      assert.strictEqual(shieldRfqAfterD3!.status, "OPEN", "The anonymous refusal must not advance the lifecycle");
+      assert.strictEqual(await pgDb.prisma.quotation.count(), quotesBeforeD3, "The anonymous refusal must not write a quotation row");
+
+      // [D1 — spoof probe] A sessioned NON-OWNER buyer names another business
+      // while bidding: attribution resolves the named business, but the
+      // response stays fully masked — naming a business never unlocks its
+      // owner's phone (the D1 blocker).
+      const spoofRes = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: shieldRfq.id,
+          sellerBusinessId: "biz-suryashakti",
+          sellerBusinessName: "SuryaShakti Green Power Solutions",
+          quoteAmount: 45500,
+          gstRate: 18,
+          terms: "Spoof probe terms",
+        }, attackerCookie())
+      );
+      assert.strictEqual(spoofRes.status, 200, "Attribution keeps working for named bids");
+      const spoofQuote = (await spoofRes.json()).data as QuotationPayloadRow & { sellerBusinessId: string };
+      probeQuoteIds.push(spoofQuote.id);
+      assert.strictEqual(spoofQuote.sellerBusinessId, "biz-suryashakti", "The bid stays attributed to the named business");
+      assert.strictEqual(spoofQuote.contactShielded, true, "A caller that merely NAMES a business must receive the shield");
+      assert.strictEqual(spoofQuote.sellerPhone, "+91 98••• •••••", "Spoof probe receives masked seller contact");
+      assert.ok(! spoofQuote.sellerPhone.includes("9825098765"), "Raw owner phone of the named business must never leak");
+      assert.strictEqual(spoofQuote.quoteAmount, 45500, "Commercial comparison data stays usable while contact is shielded");
+      assert.strictEqual(spoofQuote.gstAmount, 8190, "GST math stays intact on shielded payloads");
+
+      // [D1 — unowned session claim] A session whose businessId claim is NOT
+      // owned by the session user defaults to buyer posture: untrusted claim
+      // is ignored for exposure; caller-supplied id still attributes (here a
+      // different business), and the response is masked.
+      const foreignClaimToken = createSessionToken({
+        id: "usr_attacker_mumbai",
+        phoneNumber: "+919900001111",
+        fullName: "Attacker",
+        role: "BUYER",
+        businessId: "biz-ludhiana-steel-traders", // claim the session does NOT own
+      });
+      const foreignClaimRes = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: shieldRfq.id,
+          sellerBusinessId: "biz-deccan-paper",
+          sellerBusinessName: "Deccan Paper Crafts & Packaging",
+          quoteAmount: 46000,
+          gstRate: 18,
+          terms: "Unowned-claim probe terms",
+        }, `mo_session=${foreignClaimToken}`)
+      );
+      assert.strictEqual(foreignClaimRes.status, 200, "Caller-supplied attribution keeps working in buyer posture");
+      const foreignClaimQuote = (await foreignClaimRes.json()).data as QuotationPayloadRow & { sellerBusinessId: string };
+      probeQuoteIds.push(foreignClaimQuote.id);
+      assert.strictEqual(foreignClaimQuote.sellerBusinessId, "biz-deccan-paper", "Attribution falls through to the caller-supplied business");
+      assert.strictEqual(foreignClaimQuote.contactShielded, true, "Unowned business claims never unlock seller contact");
+      assert.strictEqual(foreignClaimQuote.sellerPhone, "+91 98••• •••••", "Buyer-posture callers receive masked seller contact");
+      assert.ok(!foreignClaimQuote.sellerPhone.includes("9894889735"), "Raw Deccan owner phone must never leak to a spoofed claim");
+
+      // [D1 — truthful seller attribution] A session owning a business wins
+      // attribution even when the caller NAMES a foreign business: the named
+      // business never receives the bid, and the seller sees only their OWN
+      // contact (which they are entitled to). The session user id below is the
+      // seeded DB owner of biz-bharat-fasteners, so the PG ownership
+      // validation holds (bharatOwnerCookie — see the helper comment).
+      const sellerForeignNameRes = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: shieldRfq.id,
+          sellerBusinessId: "biz-ludhiana-steel-traders",
+          sellerBusinessName: "Ludhiana Steel Traders",
+          quoteAmount: 47000,
+          gstRate: 18,
+          terms: "Seller foreign-name probe terms",
+        }, bharatOwnerCookie())
+      );
+      assert.strictEqual(sellerForeignNameRes.status, 200);
+      const sellerForeignNameQuote = (await sellerForeignNameRes.json()).data as QuotationPayloadRow & { sellerBusinessId: string };
+      probeQuoteIds.push(sellerForeignNameQuote.id);
+      assert.strictEqual(
+        sellerForeignNameQuote.sellerBusinessId,
+        "biz-bharat-fasteners",
+        "Ownership-validated session business wins attribution over caller-supplied naming"
+      );
+      assert.strictEqual(sellerForeignNameQuote.contactShielded, false, "The quoting business may inspect its own bid");
+      assert.strictEqual(sellerForeignNameQuote.sellerPhone, "+919814012345", "The seller sees their OWN business phone, not the named one");
+
+      // [D1 — GET-consistency, documented in ADR-008 §2] The RFQ owner naming
+      // a business stays owner-unmasked on the POST response: the same
+      // quotation is already raw to them through the GET feed they own.
+      const ownerNamedRes = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: shieldRfq.id,
+          sellerBusinessId: "biz-ludhiana-steel-traders",
+          sellerBusinessName: "Ludhiana Steel Traders",
+          quoteAmount: 46500,
+          gstRate: 18,
+          terms: "Owner-named probe terms",
+        }, ownerCookie())
+      );
+      assert.strictEqual(ownerNamedRes.status, 200);
+      const ownerNamedQuote = (await ownerNamedRes.json()).data as QuotationPayloadRow & { sellerBusinessId: string };
+      probeQuoteIds.push(ownerNamedQuote.id);
+      assert.strictEqual(ownerNamedQuote.sellerBusinessId, "biz-ludhiana-steel-traders", "Without a session business, caller-supplied id attributes");
+      assert.strictEqual(ownerNamedQuote.contactShielded, false, "Owner-of-RFQ unlock mirrors the GET feed (ADR-008 §2)");
+      assert.strictEqual(ownerNamedQuote.sellerPhone, "+919865775272", "Owner receives raw seller contact consistent with their GET feed");
+
+      // [D1 — owner award] PATCH accept response: the owner sees the awarded
+      // quotation with raw seller contact (same unlock the GET feed applies).
+      const shieldAward = await quotationsRoute.PATCH(
+        patchRequest({ quotationId: ownerNamedQuote.id, status: "ACCEPTED" }, ownerCookie())
+      );
+      assert.strictEqual(shieldAward.status, 200, "Owner award must succeed on the shield-probe RFQ");
+      const shieldAwardJson = await shieldAward.json();
+      assert.strictEqual(shieldAwardJson.data.quotation.status, "ACCEPTED");
+      assert.strictEqual(shieldAwardJson.data.quotation.contactShielded, false, "Owner-award response stays unmasked for the owner");
+      assert.strictEqual(shieldAwardJson.data.quotation.sellerPhone, "+919865775272", "Award unlock delivers raw seller contact (GET-consistency)");
+      assert.strictEqual(shieldAwardJson.data.requirement.status, "ACCEPTED", "Derived award tier keeps the ADR-006 payload contract");
+
+      // The requirement advanced exactly four probe bids (distinct businesses,
+      // duplicate guard respected) and the anonymous probe never wrote.
+      const shieldRfqEndState = await pgDb.prisma.buyRequirement.findUnique({ where: { id: shieldRfq.id } });
+      assert.strictEqual(shieldRfqEndState!.quotesCount, 4, "Exactly the four authorized probe bids must exist");
     } finally {
       // Probe cleanup: quotations first (FK), then the requirements, then the
       // in-memory notification rows created by this battery. Count mismatches

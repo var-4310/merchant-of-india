@@ -21,7 +21,7 @@ import type { BusinessProfile, Prisma } from "@prisma/client";
  * the catalog read cutover (payload builders + store adapters, no duplicated
  * route logic).
  *
- * Contract notes (see docs/DECISIONS.md ADR-006):
+ * Contract notes (see docs/DECISIONS.md ADR-006 + ADR-008):
  *  - Award state: the DB `RFQStatus` enum keeps A1's contract set
  *    (OPEN | QUOTED | CLOSED | CANCELLED). The demo-only `ACCEPTED` RFQ tier is
  *    DERIVED on read: QUOTED + an existing quotation.status = ACCEPTED maps to
@@ -30,11 +30,19 @@ import type { BusinessProfile, Prisma } from "@prisma/client";
  *  - Response envelopes, error-code ladders and payload field shapes stay
  *    identical across adapters. meta.total in GET /api/quotations is the
  *    DATABASE count (unfiltered) vs the store count in demo mode.
+ *  - Contact shielding (ADR-008): the services return RAW database payloads;
+ *    the routes own the browser-safe masking pass (same builder as GET) for
+ *    every POST/PATCH/GET response. This file additionally owns seller
+ *    attribution truth (resolveValidatedSessionBusinessId) and the registered
+ *    gates — quotation POST is session-gated in postgres mode (401
+ *    UNAUTHORIZED, mirroring the RFQ route) so no anonymous write is possible.
  *  - Notify hooks (notifyRfqMatch / notifyQuotationReceived /
  *    notifyQuotationDecision) fire in both modes with real DB ids as
- *    recipients; the notification log itself stays in-memory (A6 scope).
+ *    recipients and carry the raw payloads (SMS routing reads buyerPhone); the
+ *    notification log itself stays in-memory (A6 scope).
  *  - DB failures degrade GETs to the demo feed (never a 500); writes fail
- *    closed with the same SERVER_ERROR envelope instead of forking demo data.
+ *    closed with the same SERVER_ERROR envelope instead of forking demo data
+ *    (details are logged server-side only, never echoed to clients).
  */
 
 /** Typed service failure; the route maps it 1:1 onto the HTTP error ladder. */
@@ -370,28 +378,60 @@ export interface CreateQuotationInput {
 }
 
 /**
- * Seller identity resolution, mirroring the demo store's PREVIEW_SUPPLIERS
- * match (explicit id → session business → exact name → bidirectional name
- * containment — the demo matcher's semantics — oldest profile first for
- * determinism). Returns null when no truthful attribution exists; the route
- * refuses with 400 instead of fabricating a foreign key.
+ * [D1 — contact-shield hardening] Validates a session's seller-identity claim
+ * against the live table. Sessions represent a seller identity ONLY through
+ * `SessionUser.businessId`, so a caller may act for that business only when
+ * the profile EXISTS and is OWNED by the session user
+ * (`BusinessProfile.userId === SessionUser.id`). Anything else (missing
+ * profile, stale cookie, foreign claim) resolves to null and the caller is
+ * treated as plain buyer posture — attribution then falls back to the
+ * caller-supplied id/name and every seller contact stays masked.
+ *
+ * Consumed by the route layer for the response exposure decision (effective
+ * session user) and by resolveSellerBusiness for truthful attribution.
+ */
+export async function resolveValidatedSessionBusinessId(
+  sessionUser: SessionUser | null
+): Promise<string | null> {
+  const claimedBusinessId = sessionUser?.businessId;
+  if (!sessionUser || !claimedBusinessId) return null;
+  const profile = await prisma.businessProfile.findUnique({
+    where: { id: claimedBusinessId },
+    select: { id: true, userId: true },
+  });
+  return profile && profile.userId === sessionUser.id ? profile.id : null;
+}
+
+/**
+ * Seller identity resolution (the demo store's PREVIEW_SUPPLIERS matcher
+ * semantics — exact name → bidirectional name containment, oldest profile
+ * first for determinism) re-ordered for attribution truth under [D1]:
+ *   1. the session's OWN business, validated by ownership (session-wins — a
+ *      signed-in seller is always attributed truthfully to their own profile);
+ *   2. an explicitly supplied `sellerBusinessId` that exists (the buyer-named
+ *      bid flows of the preview matrix — attributed, but the caller is NOT the
+ *      business, so contact stays masked in the response);
+ *   3. exact name → containment name match.
+ * Returns null when nothing resolves; the route refuses with 400 instead of
+ * fabricating a foreign key.
  */
 async function resolveSellerBusiness(
   input: CreateQuotationInput
 ): Promise<Pick<BusinessProfile, "id" | "businessName" | "verificationStatus" | "userId"> | null> {
+  const sessionBusinessId = await resolveValidatedSessionBusinessId(input.sessionUser);
+  if (sessionBusinessId) {
+    const bySession = await prisma.businessProfile.findUnique({
+      where: { id: sessionBusinessId },
+      select: { id: true, businessName: true, verificationStatus: true, userId: true },
+    });
+    if (bySession) return bySession;
+  }
   if (input.sellerBusinessId) {
     const byId = await prisma.businessProfile.findUnique({
       where: { id: input.sellerBusinessId },
       select: { id: true, businessName: true, verificationStatus: true, userId: true },
     });
     if (byId) return byId;
-  }
-  if (input.sessionUser?.businessId) {
-    const bySession = await prisma.businessProfile.findUnique({
-      where: { id: input.sessionUser.businessId },
-      select: { id: true, businessName: true, verificationStatus: true, userId: true },
-    });
-    if (bySession) return bySession;
   }
   const normalized = String(input.sellerBusinessName).toLowerCase().trim();
   if (normalized) {
@@ -436,6 +476,18 @@ export async function createPostgresQuotation(input: CreateQuotationInput): Prom
       "RFQ_NOT_ACTIVE",
       `Requirement is ${mapDbRfqStatus(rfq.status, awarded)}; new quotations can no longer be submitted`
     );
+  }
+
+  // [D3 — registered-buyer gate] A PostgreSQL (registered-account) posture
+  // never lets a cookie-less request persist anything: quotation submission
+  // requires a signed-in session, exactly like the RFQ route's gate
+  // (ADR-006 §4 / ADR-008). The gate sits after the rfq-lookup (404) and
+  // lifecycle (409) checks so anonymous probing of unknown / awarded rows
+  // keeps the historical ladder — but ALWAYS before seller attribution and
+  // the write: no anonymous request can create rows, increment quotesCount,
+  // advance the lifecycle or fire notifications.
+  if (!input.sessionUser) {
+    throw new RfqServiceError(401, "UNAUTHORIZED", "Sign in to submit a quotation");
   }
 
   const seller = await resolveSellerBusiness(input);

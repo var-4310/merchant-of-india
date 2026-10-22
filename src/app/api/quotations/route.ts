@@ -17,10 +17,25 @@ import {
   applyPostgresQuotationDecision,
   createPostgresQuotation,
   listPostgresQuotations,
+  resolveValidatedSessionBusinessId,
 } from "@/modules/rfq/rfq-postgres";
 import { notifyQuotationDecision, notifyQuotationReceived } from "@/modules/messaging/notifications";
 
 type QuotationPayload = QuotationItem & { contactShielded: boolean };
+
+/**
+ * [ADR-008 — contact-shield exposure session] In PG mode a session's
+ * `businessId` claim may unlock seller contact only when the claimed profile
+ * exists AND is owned by the session user (validated server-side). Anything
+ * else falls back to buyer posture: the claim is stripped below so the
+ * F-001 builder can never unmask a business the caller does not represent.
+ * The demo adapter keeps the lightweight comparison (see ADR-006).
+ */
+async function effectiveExposureUser(user: SessionUser | null): Promise<SessionUser | null> {
+  if (!user?.businessId || getActiveDataAdapter() !== "postgres") return user;
+  const validatedBusinessId = await resolveValidatedSessionBusinessId(user);
+  return validatedBusinessId ? user : { ...user, businessId: undefined };
+}
 
 /**
  * [F-001] Browser-safe quotation payload per docs/API_CONTRACTS.md §2.5.
@@ -32,6 +47,11 @@ type QuotationPayload = QuotationItem & { contactShielded: boolean };
  * Every other requester receives fully usable commercial comparison data
  * (amounts, GST breakdown, terms, supplier business name) with the private
  * seller contact masked to the project-wide shield form "+91 98••• •••••".
+ * [ADR-008] This is now the single F-001 pass for the quotation module's
+ * GET *and* POST|PATCH responses: write responses route through the exact
+ * same rule set (owner-of-RFQ / quoting-business / ADMIN-STAFF unlock; all
+ * other callers — including any session that merely NAMES a business — stay
+ * masked), so no response channel exposes more than the GET feed would.
  * Shared verbatim across both adapters: the PostgreSQL read service returns
  * the identical row shape plus the parent-RFQ index this sanitizer needs.
  */
@@ -105,7 +125,8 @@ export async function GET(request: NextRequest) {
   }
 
   const { user: sessionUser } = resolveDemoSession(request);
-  const data = feed.quotes.map((q) => buildQuotationPayload(q, feed.rfqIndex, sessionUser));
+  const exposureUser = await effectiveExposureUser(sessionUser);
+  const data = feed.quotes.map((q) => buildQuotationPayload(q, feed.rfqIndex, exposureUser));
 
   return NextResponse.json({
     success: true,
@@ -179,9 +200,11 @@ export async function POST(request: NextRequest) {
       // [A5 / Phase-1.5] Table-backed quotation submission: server-computed
       // GST, DB-level duplicate-bid guard (409 DUPLICATE_QUOTATION) and the
       // RFQ-not-active gate (awarded/closed → 409 RFQ_NOT_ACTIVE) with the
-      // exact demo ladder. Seller identity resolves from sellerBusinessId →
-      // session business → business-name match; an unattributable bid is a
-      // 400 rather than a fabricated foreign key.
+      // exact demo ladder. Seller identity resolves from the ownership-
+      // validated session business → sellerBusinessId → business-name match;
+      // an unattributable bid is a 400 rather than a fabricated foreign key.
+      // [ADR-008] Registered-buyer gate: cookie-less submissions are refused
+      // 401 UNAUTHORIZED by the service (no anonymous write ever happens).
       const { user: sessionUser } = resolveDemoSession(request);
       try {
         const { quotation, rfq } = await createPostgresQuotation({
@@ -197,12 +220,22 @@ export async function POST(request: NextRequest) {
         });
 
         // [A6 / Phase 5] Notify the RFQ owner buyer that a new quotation
-        // arrived (real usr_* / biz-* ids; in-memory notification log).
+        // arrived (raw payloads — SMS routing reads the buyer contact; the
+        // in-memory notification log is server-side only).
         notifyQuotationReceived(quotation, rfq);
 
+        // [ADR-008] The submission response travels through the exact F-001
+        // masking pass the GET feed uses: only the quoting business itself,
+        // the RFQ owner, or ADMIN/STAFF receive raw seller contact — every
+        // other caller (including one that merely NAMES a business) gets the
+        // masked shield form with contactShielded:true.
         return NextResponse.json({
           success: true,
-          data: quotation,
+          data: buildQuotationPayload(
+            quotation,
+            new Map([[rfq.id, rfq]]),
+            await effectiveExposureUser(sessionUser)
+          ),
         });
       } catch (error) {
         if (error instanceof RfqServiceError) {
@@ -211,8 +244,11 @@ export async function POST(request: NextRequest) {
             { status: error.status }
           );
         }
+        // [D5] Full trace stays server-side; the envelope never echoes
+        // driver/library internals to the client.
+        console.error("[api/quotations] POST (postgresql) failed:", error);
         return NextResponse.json(
-          { success: false, error: { code: "SERVER_ERROR", message: "Failed to submit quotation", details: String(error) } },
+          { success: false, error: { code: "SERVER_ERROR", message: "Failed to submit quotation" } },
           { status: 500 }
         );
       }
@@ -293,13 +329,20 @@ export async function POST(request: NextRequest) {
     // [A6 / Phase 5] Notify the RFQ owner buyer that a new quotation arrived.
     notifyQuotationReceived(newQuote, rfq);
 
+    // [ADR-008] Demo-path POST responses pass through the same F-001 masking
+    // builder as the GET feed and the postgres route (owner-of-RFQ /
+    // quoting-business / ADMIN-STAFF unlock; everyone else masked).
+    const { user: demoSessionUser } = resolveDemoSession(request);
     return NextResponse.json({
       success: true,
-      data: newQuote,
+      data: buildQuotationPayload(newQuote, new Map([[rfq.id, rfq]]), demoSessionUser),
     });
   } catch (error) {
+    // [D5] Full trace stays server-side; the envelope never echoes
+    // driver/library internals to the client.
+    console.error("[api/quotations] POST failed:", error);
     return NextResponse.json(
-      { success: false, error: { code: "SERVER_ERROR", message: "Failed to submit quotation", details: String(error) } },
+      { success: false, error: { code: "SERVER_ERROR", message: "Failed to submit quotation" } },
       { status: 500 }
     );
   }
@@ -373,10 +416,20 @@ export async function PATCH(request: NextRequest) {
         // [A6 / Phase 5] Notify the seller business about the award / rejection.
         notifyQuotationDecision(result.quotation, result.rfq);
 
+        // [ADR-008] Decision responses route through the exact F-001 masking
+        // pass the GET feed uses — the decision ladder (only the requirement
+        // owner or ADMIN/STAFF reach 200) means the owner sees their unlocked
+        // seller contact for the award they just registered, consistent with
+        // their GET feed; every payload is still assembled by the same builder.
+        const exposureUser = await effectiveExposureUser(sessionUser);
         return NextResponse.json({
           success: true,
           data: {
-            quotation: result.quotation,
+            quotation: buildQuotationPayload(
+              result.quotation,
+              new Map([[result.rfq.id, result.rfq]]),
+              exposureUser
+            ),
             requirement: result.rfq,
           },
         });
@@ -387,8 +440,11 @@ export async function PATCH(request: NextRequest) {
             { status: error.status }
           );
         }
+        // [D5] Full trace stays server-side; the envelope never echoes
+        // driver/library internals to the client.
+        console.error("[api/quotations] PATCH (postgresql) failed:", error);
         return NextResponse.json(
-          { success: false, error: { code: "SERVER_ERROR", message: "Failed to update quotation", details: String(error) } },
+          { success: false, error: { code: "SERVER_ERROR", message: "Failed to update quotation" } },
           { status: 500 }
         );
       }
@@ -430,16 +486,23 @@ export async function PATCH(request: NextRequest) {
     // [A6 / Phase 5] Notify the seller business about the award / rejection.
     notifyQuotationDecision(result.quotation, result.rfq);
 
+    // [ADR-008] Demo-path PATCH responses pass through the same F-001 masking
+    // builder as the GET feed (decision callers are the requirement owner or
+    // ADMIN/STAFF, so the payload is unlocked for them — same rules, same
+    // `contactShielded` vocabulary).
     return NextResponse.json({
       success: true,
       data: {
-        quotation: result.quotation,
+        quotation: buildQuotationPayload(result.quotation, new Map([[rfq.id, rfq]]), sessionUser),
         requirement: result.rfq,
       },
     });
   } catch (error) {
+    // [D5] Full trace stays server-side; the envelope never echoes
+    // driver/library internals to the client.
+    console.error("[api/quotations] PATCH failed:", error);
     return NextResponse.json(
-      { success: false, error: { code: "SERVER_ERROR", message: "Failed to update quotation", details: String(error) } },
+      { success: false, error: { code: "SERVER_ERROR", message: "Failed to update quotation" } },
       { status: 500 }
     );
   }
