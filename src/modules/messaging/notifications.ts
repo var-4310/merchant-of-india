@@ -24,8 +24,9 @@
 import { SEED_LISTINGS } from "@/data/listings";
 import type { BuyRequirementItem, MessageItem, QuotationItem } from "@/data/rfq/store";
 import { DEMO_PREVIEW_BUYER_ID } from "@/lib/auth/demo-session";
-import { getActiveDataAdapter } from "@/lib/db";
+import { getActiveDataAdapter, prisma } from "@/lib/db";
 import { dispatchSms } from "@/lib/sms";
+import type { Prisma } from "@prisma/client";
 
 export type NotificationChannel = "IN_APP" | "SMS" | "EMAIL" | "PWA_PUSH" | "WHATSAPP";
 
@@ -89,6 +90,138 @@ export interface NotificationInput {
 
 /** In-memory adapter store backing GET /api/notifications until Postgres lands. */
 export const IN_MEMORY_NOTIFICATIONS: NotificationRecord[] = [];
+
+/* -------------------------------------------------------------------------- */
+/* PostgreSQL notification log (Phase-1.5 — A6 mirror, ADR-007)                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * [Phase-1.5 write cutover] When the postgres adapter is active, every
+ * notification is ALSO persisted into the `notifications` table so reads,
+ * unread counts and mark-read survive process restarts. The in-memory engine
+ * stays the producer-of-record (dispatch bookkeeping mirrors the future
+ * multi-consumer queue); the DB write is fire-and-forget:
+ *   - duplicate replays hit the dedupeKey UNIQUE index → skipped silently
+ *     (P2002), so retried events never double-store;
+ *   - unreachable PostgreSQL degrades gracefully (skip-when-unreachable
+ *     semantics — suite/CI runs without a DB never fail the triggering flow);
+ *   - provider/DB failures are logged for monitoring, never thrown.
+ */
+let dbUnreachableLogged = false;
+
+export async function persistPostgresNotification(record: NotificationRecord): Promise<void> {
+  if (getActiveDataAdapter() !== "postgres") return;
+  try {
+    await prisma.notification.create({
+      data: {
+        id: record.id,
+        dedupeKey: record.dedupeKey,
+        eventType: record.eventType,
+        recipientId: record.recipientId,
+        recipientKind: record.recipientKind,
+        title: record.title,
+        body: record.body,
+        channels: record.channels as unknown as Prisma.InputJsonValue,
+        delivery: record.delivery as unknown as Prisma.InputJsonValue,
+        meta:
+          record.meta && Object.keys(record.meta).length > 0
+            ? (record.meta as Prisma.InputJsonValue)
+            : undefined,
+        read: record.read,
+        createdAt: new Date(record.createdAt),
+      },
+    });
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? String((error as { code?: string }).code)
+        : undefined;
+    if (code === "P2002") {
+      // Duplicate replay — the dedupe key row already exists, nothing to store.
+      dbUnreachableLogged = false;
+      return;
+    }
+    // Skip-when-unreachable (contract with the test battery + graceful ops):
+    // log once per outage burst instead of spamming for every notification.
+    if (!dbUnreachableLogged) {
+      dbUnreachableLogged = true;
+      console.error("[notifications:postgres] notification log write failed (further identical failures silenced until recovery):", String(error).slice(0, 200));
+    } else {
+      console.error("[notifications:postgres] notification log write failed:", code || "(no code)");
+    }
+  }
+}
+
+interface NotificationRow {
+  id: string;
+  dedupeKey: string;
+  eventType: string;
+  recipientId: string;
+  recipientKind: string;
+  title: string;
+  body: string;
+  channels: unknown;
+  delivery: unknown;
+  meta: unknown;
+  read: boolean;
+  createdAt: Date;
+}
+
+/** DB row -> NotificationRecord shape (identical external contract both adapters). */
+function notificationRowToRecord(row: NotificationRow): NotificationRecord {
+  return {
+    id: row.id,
+    dedupeKey: row.dedupeKey,
+    eventType: row.eventType as NotificationEventType,
+    recipientId: row.recipientId,
+    recipientKind: row.recipientKind as NotificationRecipientKind,
+    title: row.title,
+    body: row.body,
+    channels: Array.isArray(row.channels) ? (row.channels as NotificationChannel[]) : [],
+    delivery: Array.isArray(row.delivery)
+      ? (row.delivery as NotificationDeliveryAttempt[])
+      : [],
+    meta: (row.meta ?? {}) as NotificationMeta,
+    read: row.read,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+const NOTIFICATION_ROW_ORDER = { createdAt: "desc" } as const;
+
+export async function listPostgresNotifications(
+  recipientIds: string | string[],
+  limit = 30
+): Promise<NotificationRecord[]> {
+  const rows = await prisma.notification.findMany({
+    where: { recipientId: { in: recipientIdList(recipientIds) } },
+    orderBy: NOTIFICATION_ROW_ORDER,
+    take: limit,
+  });
+  return rows.map((row) => notificationRowToRecord(row));
+}
+
+export async function getPostgresUnreadCount(recipientIds: string | string[]): Promise<number> {
+  return prisma.notification.count({
+    where: { recipientId: { in: recipientIdList(recipientIds) }, read: false },
+  });
+}
+
+/** Marks notifications read in the DB; ids omitted => mark everything for the person. */
+export async function markPostgresNotificationsRead(
+  recipientIds: string | string[],
+  ids?: string[]
+): Promise<number> {
+  const where: Prisma.NotificationWhereInput = {
+    recipientId: { in: recipientIdList(recipientIds) },
+    read: false,
+  };
+  if (ids && ids.length > 0) where.id = { in: ids };
+  const result = await prisma.notification.updateMany({ where, data: { read: true } });
+  // Keep the in-process mirror honest so cross-adapter reads never disagree.
+  markNotificationsRead(recipientIds, ids);
+  return result.count;
+}
 
 let notificationSeq = 0;
 
@@ -268,6 +401,11 @@ export function enqueueNotification(input: NotificationInput): NotificationRecor
     // same provider-adapter pattern as src/lib/sms.ts (see CHANNEL_ROADMAP).
     record.delivery.push({ channel, status: "skipped", ok: false, reason: "no adapter yet" });
   }
+
+  // [Phase-1.5] Postgres mirror: the in-memory adapter remains the producer;
+  // the notifications table additionally persists the record when the active
+  // adapter is postgres (fire-and-forget; dedupe + offline-skip inside).
+  void persistPostgresNotification(record);
 
   return record;
 }
@@ -488,33 +626,49 @@ export interface NotifyMessageContext {
   /** The supplier/business side of the thread. */
   partner: string;
   viewerId?: string;
+  /** Canonical DB participants (ADR-007, postgres mode). When supplied they
+   * replace name-alias mailboxes with the real `usr-*`/`biz-*` ids so DB
+   * notification rows address durable inboxes instead of thread-local keys. */
+  partnerBusinessId?: string;
+  conversationBuyerId?: string;
+  /** Posting side resolved from the persisted conversation row. */
+  senderSide?: "BUYER" | "SELLER" | "OTHER";
 }
 
 /**
  * Direct message posted → notify the other party:
- *   - buyer posts  → notify the seller partner mailbox (`partner:<name>`)
+ *   - buyer posts  → notify the seller partner mailbox (`biz-*` id when the
+ *                    canonical participants are known (ADR-007), otherwise
+ *                    the legacy `partner:<name>` service mailbox)
  *   - seller posts → notify the buyer user recorded for that conversation
- *                    (falls back to the demo buyer while the in-memory
- *                    adapter is active, otherwise the guest inbox)
+ *                    (conversation row owner in postgres mode; falls back to
+ *                    the demo buyer while the in-memory adapter is active,
+ *                    otherwise the guest inbox)
  * Trigger source: POST /api/messages.
  */
 export function notifyNewMessage(message: MessageItem, context: NotifyMessageContext): NotificationRecord {
   const { conversationId, partner } = context;
   const partnerKey = `partner:${normalizeName(partner)}`;
-  const senderId = normalizeName(message.senderName) === normalizeName(partner) ? "partner" : "other";
+  const senderIsPartner =
+    context.senderSide === "SELLER" ||
+    (context.senderSide === undefined &&
+      normalizeName(message.senderName) === normalizeName(partner));
 
   // Buyer-side post: record the conversation's buyer recipient for replies.
-  if (senderId === "other" && context.viewerId) {
+  if (!senderIsPartner && context.viewerId) {
     conversationBuyerRecipients.set(conversationId, context.viewerId);
+  } else if (senderIsPartner && context.conversationBuyerId) {
+    // Canonical owner from the persisted thread row (postgres mode).
+    conversationBuyerRecipients.set(conversationId, context.conversationBuyerId);
   }
 
-  const senderIsPartner = senderId === "partner";
   const preview = message.content.length > 120 ? `${message.content.slice(0, 119)}…` : message.content;
 
   if (senderIsPartner) {
     // Supplier reply → the buyer side.
     const buyerId =
-      conversationBuyerRecipients.get(conversationId) ??
+      context.conversationBuyerId ||
+      conversationBuyerRecipients.get(conversationId) ||
       (getActiveDataAdapter() === "local-fallback" ? DEMO_PREVIEW_BUYER_ID : "guest-user");
     return enqueueNotification({
       dedupeKey: `message:${message.id}:${buyerId}`,
@@ -528,16 +682,25 @@ export function notifyNewMessage(message: MessageItem, context: NotifyMessageCon
     });
   }
 
-  // Buyer/side party wrote → the seller partner mailbox.
+  // Buyer/side party wrote → the seller partner mailbox. Real `biz-*` ids win
+  // whenever the canonical conversation participants are known (postgres
+  // mode); the `partner:<name>` service mailbox stays the local-fallback key.
+  const recipientId = context.partnerBusinessId || partnerKey;
   return enqueueNotification({
-    dedupeKey: `message:${message.id}:${partnerKey}`,
+    dedupeKey: `message:${message.id}:${recipientId}`,
     eventType: "MESSAGE_NEW",
-    recipientId: partnerKey,
-    recipientKind: "PARTNER",
+    recipientId,
+    recipientKind: context.partnerBusinessId ? "BUSINESS" : "PARTNER",
     title: `New message from ${message.senderName || "a buyer"}`,
     body: preview,
     channels: SMS_ACTIVE_CHANNELS,
-    meta: { conversationId, messageId: message.id, vendorName: partner, actorId: message.senderId },
+    meta: {
+      conversationId,
+      messageId: message.id,
+      vendorName: partner,
+      actorId: message.senderId,
+      businessId: context.partnerBusinessId,
+    },
   });
 }
 

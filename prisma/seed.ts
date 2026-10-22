@@ -5,7 +5,12 @@ import { SEED_CATEGORIES } from "../src/data/categories";
 import { PREVIEW_CATEGORIES, PREVIEW_PRODUCTS, PREVIEW_SUPPLIERS } from "../src/data/previewCatalog";
 import { SEED_LISTINGS } from "../src/data/listings";
 import { INDIAN_STATES_AND_UTS } from "../src/data/locations";
-import { IN_MEMORY_RFQS, IN_MEMORY_QUOTATIONS } from "../src/data/rfq/store";
+import {
+  IN_MEMORY_RFQS,
+  IN_MEMORY_QUOTATIONS,
+  IN_MEMORY_CONVERSATIONS,
+  IN_MEMORY_MESSAGES,
+} from "../src/data/rfq/store";
 import { ADMIN_VERIFICATIONS } from "../src/data/adminStore";
 
 /**
@@ -130,6 +135,7 @@ async function seed() {
     await prisma.auditLog.deleteMany();
     await prisma.savedListing.deleteMany();
     await prisma.review.deleteMany();
+    await prisma.notification.deleteMany();
     await prisma.verificationDoc.deleteMany();
     await prisma.subscription.deleteMany();
     await prisma.message.deleteMany();
@@ -356,8 +362,18 @@ async function seed() {
       const pan = adminMatch?.pan || gstin.slice(2, 12);
       const isVerified = sup.verified;
 
-      // 1. Create seller User account
-      const sellerPhone = adminMatch?.phone || "+9198" + Math.floor(10000000 + Math.random() * 90000000);
+      // 1. Create seller User account. Phones are capped to admin-registered
+      // contacts, otherwise derived DETERMINISTICALLY from the supplier id —
+      // a `Math.random()` phone would change on every reseed and break pinned
+      // regression literals + notify lookups (Phase-1.5 lesson).
+      const sellerPhone =
+        adminMatch?.phone ||
+        (() => {
+          let hash = 0;
+          for (const ch of sup.id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+          const digits = String(hash % 100000000).padStart(8, "0");
+          return `+9198${digits}`;
+        })();
       const sellerUser = await prisma.user.create({
         data: {
           id: `usr_${sup.id}`,
@@ -585,6 +601,74 @@ async function seed() {
     }
 
     // ----------------------------------------------------
+    // 6.5 SEED DEMO CONVERSATIONS & MESSAGES (messaging cutover)
+    // ----------------------------------------------------
+    console.log("💬  Seeding Buyer-Supplier Conversation Threads and Messages...");
+
+    /**
+     * [Phase-1.5 — A6, ADR-007] The in-memory demo threads (th-1..th-4) are the
+     * canonical seed source; every thread is persisted under the conversation
+     * convention `(buyerUserId, sellerBusinessId, subject)`:
+     *   - buyer side  = the designated seed buyer (`usr_buyer_delhi`);
+     *   - seller side = the business profile resolved BY PARTNER NAME (all four
+     *     demo partners are real seeded profiles);
+     *   - subject     = the thread's "item" context (e.g. "SS-304 Hex Head
+     *     Bolts") so payload threads render identically in both adapters.
+     * Supplier-side messages map to the business OWNER's user id (a real FK on
+     * messages.senderId); the buyer's own posts map to the buyer user id.
+     * Seeded history is marked read so the unread badge stays honest for
+     * post-cutover traffic. Runtime-created threads use uuid ids instead.
+     */
+    for (const thread of IN_MEMORY_CONVERSATIONS) {
+      const partnerProfile = await prisma.businessProfile.findFirst({
+        where: { businessName: thread.partner },
+        include: { user: { select: { id: true } } },
+      });
+      if (!partnerProfile) {
+        console.warn(`    ⚠️  Skipping thread "${thread.id}": no business profile named "${thread.partner}"`);
+        continue;
+      }
+
+      const threadMessages = IN_MEMORY_MESSAGES.filter((m) => m.conversationId === thread.id);
+      if (threadMessages.length === 0) continue;
+
+      const firstMessageAt = new Date(threadMessages[0].createdAt);
+      const lastMessage = threadMessages[threadMessages.length - 1];
+      const lastMessageAt = new Date(lastMessage.createdAt);
+
+      await prisma.conversation.create({
+        data: {
+          id: thread.id,
+          buyerUserId: buyerUser.id,
+          sellerBusinessId: partnerProfile.id,
+          subject: thread.item,
+          lastMessagePreview: lastMessage.content,
+          lastMessageAt,
+          createdAt: firstMessageAt,
+        },
+      });
+
+      for (const msg of threadMessages) {
+        // ADR-007 sender mapping: the partner business's owner user posts the
+        // demo supplier lines; "guest-user"/buyer-posted lines bind to the
+        // buyer user so messages.senderId always satisfies its user FK.
+        const senderIsBusiness =
+          msg.senderName === thread.partner || msg.senderId.startsWith("supplier-");
+        await prisma.message.create({
+          data: {
+            id: msg.id,
+            conversationId: thread.id,
+            senderId: senderIsBusiness ? partnerProfile.user?.id ?? buyerUser.id : buyerUser.id,
+            senderName: msg.senderName,
+            content: msg.content,
+            isRead: true,
+            createdAt: new Date(msg.createdAt),
+          },
+        });
+      }
+    }
+
+    // ----------------------------------------------------
     // 7. SEED AUDIT LOGS FOR ADMIN VERIFICATIONS
     // ----------------------------------------------------
     console.log("📝  Seeding Compliance Audit Logs...");
@@ -622,6 +706,8 @@ async function seed() {
       rfqs: await prisma.buyRequirement.count(),
       quotations: await prisma.quotation.count(),
       auditLogs: await prisma.auditLog.count(),
+      conversations: await prisma.conversation.count(),
+      messages: await prisma.message.count(),
       indianStates: INDIAN_STATES_AND_UTS.length,
     };
 
@@ -634,6 +720,8 @@ async function seed() {
     console.log(`    - RFQ Requirements:        ${counts.rfqs}`);
     console.log(`    - Quotations (with GST):   ${counts.quotations}`);
     console.log(`    - Audit Logs:              ${counts.auditLogs}`);
+    console.log(`    - Conversations/Threads:   ${counts.conversations}`);
+    console.log(`    - Messages (seeded):       ${counts.messages}`);
     console.log(`    - Indian States/UTs:       ${counts.indianStates}`);
     console.log("=====================================================");
 

@@ -82,6 +82,8 @@ model User {
   reviews         Review[]
   savedListings   SavedListing[]
   auditLogs       AuditLog[]
+  // Phase-1.5 messaging cutover (A6, ADR-007): the buyer side of every thread.
+  buyerConversations Conversation[] @relation("BuyerConversations")
 
   @@map("users")
 }
@@ -116,6 +118,8 @@ model BusinessProfile {
   quotes            Quotation[]
   subscriptions     Subscription[]
   verificationDocs  VerificationDoc[]
+  // Phase-1.5 messaging cutover (A6, ADR-007): this business's threads.
+  conversations     Conversation[]
 
   @@index([state, city])
   @@index([verificationStatus])
@@ -262,11 +266,34 @@ model Conversation {
   id        String   @id @default(uuid())
   enquiryId String?  @unique
   enquiry   Enquiry? @relation(fields: [enquiryId], references: [id], onDelete: SetNull)
+
+  // ---------------------------------------------------------------
+  // [Phase-1.5 write cutover — A6, ADR-007] Participant-keyed threads.
+  //
+  // Canonical conversation convention: a thread is keyed by
+  //   (buyerUserId, sellerBusinessId, subject)
+  // where buyerUserId is the session user that owns the buyer side and
+  // sellerBusinessId is the merchant profile that owns the seller side.
+  // Subject ("item" context, default "") keeps multiple threads between the
+  // same pair apart; buyer/business keys make participant authorization and
+  // ?with= resume a DB-level lookup instead of a name match.
+  // ---------------------------------------------------------------
+  buyerUserId     String
+  buyerUser       User            @relation("BuyerConversations", fields: [buyerUserId], references: [id], onDelete: Cascade)
+  sellerBusinessId String
+  sellerBusiness  BusinessProfile @relation(fields: [sellerBusinessId], references: [id], onDelete: Cascade)
+  subject         String          @default("")
+  lastMessagePreview String       @default("")
+  lastMessageAt   DateTime        @default(now())
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   messages Message[]
 
+  @@unique([buyerUserId, sellerBusinessId, subject])
+  @@index([sellerBusinessId])
+  @@index([buyerUserId, lastMessageAt])
   @@map("conversations")
 }
 
@@ -274,8 +301,13 @@ model Message {
   id             String       @id @default(uuid())
   conversationId String
   conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  // Sender identity (ADR-007): the DB user of whoever posted. Buyer-side
+  // posts carry the session user id; supplier-side posts carry the business
+  // owner's user id. senderName is the display label (business name or
+  // buyer name) so payloads keep the in-store message shape verbatim.
   senderId       String
   sender         User         @relation("SentMessages", fields: [senderId], references: [id], onDelete: Cascade)
+  senderName     String       @default("")
   content        String
   attachments    String[]     @default([])
   isRead         Boolean      @default(false)
@@ -283,6 +315,31 @@ model Message {
 
   @@index([conversationId])
   @@map("messages")
+}
+
+// [Phase-1.5 — A6] Notification log persisted on PostgreSQL (ADR-007).
+// recipientId is a MAILBOX key, deliberately NOT a foreign key: the engine
+// addresses real session users (`usr-*`), business mailboxes (`biz-*`) and,
+// while a thread has no resolvable business profile, service mailboxes
+// ( partner:<name> / guest-user ). dedupeKey is UNIQUE so duplicate event
+// replays can never insert a second row for the same notification.
+model Notification {
+  id            String   @id @default(uuid())
+  dedupeKey     String   @unique
+  eventType     String // RFQ_MATCH | QUOTATION_RECEIVED | QUOTATION_DECISION | MESSAGE_NEW
+  recipientId   String
+  recipientKind String // USER | BUSINESS | PARTNER
+  title         String
+  body          String
+  channels      Json     @default("[]")
+  delivery      Json     @default("[]")
+  meta          Json?
+  read          Boolean  @default(false)
+  createdAt     DateTime @default(now())
+
+  @@index([recipientId, createdAt])
+  @@index([recipientId, read])
+  @@map("notifications")
 }
 
 model Subscription {

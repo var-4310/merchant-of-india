@@ -749,6 +749,8 @@ async function runTestSuite() {
     const baselineAcceptedCount = await pgDb.prisma.quotation.count({ where: { status: "ACCEPTED" } });
     /** Only dynamically created probe DB ids are swept — seeded rows are never touched. */
     const probeRfqIds: string[] = [];
+    const probeQuoteIds: string[] = [];
+    const probeNotificationKeys: string[] = [];
 
     RUNTIME_ENV.DATA_ADAPTER = "postgres";
     try {
@@ -828,6 +830,7 @@ async function runTestSuite() {
       );
       assert.strictEqual(quoteRes.status, 200, "PG quotation POST must succeed");
       const probeQuote = (await quoteRes.json()).data as QuotationItem;
+      probeQuoteIds.push(probeQuote.id);
       assert.strictEqual(probeQuote.requirementId, probeRfq.id);
       assert.strictEqual(probeQuote.status, "PENDING");
       assert.strictEqual(probeQuote.gstAmount, 7200, "Server-computed 18% GST must persist");
@@ -866,6 +869,7 @@ async function runTestSuite() {
       );
       assert.strictEqual(secondRes.status, 200, "A second distinct business may bid");
       const secondQuote = (await secondRes.json()).data as QuotationItem;
+      probeQuoteIds.push(secondQuote.id);
       assert.strictEqual(secondQuote.sellerVerified, true, "VERIFIED businesses flag verified");
       const rfqAfterSecond = await pgDb.prisma.buyRequirement.findUnique({ where: { id: probeRfq.id } });
       assert.strictEqual(rfqAfterSecond!.quotesCount, 2);
@@ -954,7 +958,7 @@ async function runTestSuite() {
         (q) => q.id === probeQuote.id
       )!;
       assert.strictEqual(ownerRow.contactShielded, false, "Owning buyer unlocks seller contact on their RFQ");
-      assert.strictEqual(ownerRow.sellerPhone, "+919810581184", "Unmasked contact comes from the DB join");
+      assert.strictEqual(ownerRow.sellerPhone, "+919865775272", "Unmasked contact comes from the DB join (deterministic seeded phone, Phase-1.5)");
 
       // --- 8f.5 Notification hooks fire on the postgres write path (in-memory log).
       const rfqMatch = notifications8f.IN_MEMORY_NOTIFICATIONS.find(
@@ -975,6 +979,22 @@ async function runTestSuite() {
       );
       assert.ok(decision, "PATCH accept must notify the winning business");
       assert.strictEqual(decision!.recipientId, "biz-ludhiana-steel-traders");
+      probeNotificationKeys.push(`rfq-match:${probeRfq.id}:`);
+
+      // [Phase-1.5 — A6] Notifications are DB-mirrored under the postgres
+      // adapter: settle the fire-and-forget persist and verify the mirrors
+      // exist with the SAME dedupe keys / recipients before the sweep.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const mirroredMatch = await pgDb.prisma.notification.findFirst({
+        where: { dedupeKey: rfqMatch!.dedupeKey },
+      });
+      assert.ok(mirroredMatch, "RFQ match notifications persist to the notifications table");
+      assert.strictEqual(mirroredMatch!.recipientId, rfqMatch!.recipientId);
+      const mirroredDecision = await pgDb.prisma.notification.findUnique({
+        where: { dedupeKey: `quotation-decision:${probeQuote.id}:accepted` },
+      });
+      assert.ok(mirroredDecision, "Decision notifications persist to the notifications table");
+      assert.strictEqual(mirroredDecision!.recipientId, "biz-ludhiana-steel-traders");
 
       // --- 8f.6 Ladder preservation on unknown rows (404, not 500).
       const unknownQuote = await quotationsRoute.PATCH(
@@ -1002,6 +1022,25 @@ async function runTestSuite() {
         for (const rfqId of probeRfqIds) {
           await pgDb.prisma.quotation.deleteMany({ where: { requirementId: rfqId } });
           await pgDb.prisma.buyRequirement.deleteMany({ where: { id: rfqId } });
+          // [Phase-1.5] notifications are DB-mirrored now — sweep this probe's
+          // persisted rows (dedupe-key prefixes are rfq/probe-id-scoped).
+          await pgDb.prisma.notification.deleteMany({
+            where: { OR: [
+              { dedupeKey: { startsWith: `rfq-match:${rfqId}:` } },
+              { meta: { path: ["rfqId"], equals: rfqId } },
+            ] },
+          });
+        }
+        for (const probeNotificationKey of probeNotificationKeys) {
+          await pgDb.prisma.notification.deleteMany({ where: { dedupeKey: { startsWith: probeNotificationKey } } });
+        }
+        for (const probeQuoteId of probeQuoteIds) {
+          await pgDb.prisma.notification.deleteMany({
+            where: { OR: [
+              { dedupeKey: { startsWith: `quotation-received:${probeQuoteId}` } },
+              { dedupeKey: { startsWith: `quotation-decision:${probeQuoteId}:` } },
+            ] },
+          });
         }
       } catch (sweepErr) {
         console.warn("[TEST 8f] Probe sweep encountered a DB error:", sweepErr);
@@ -1022,6 +1061,517 @@ async function runTestSuite() {
       notifications8f.IN_MEMORY_NOTIFICATIONS.push(...notificationsBefore8f);
       if (adapterBefore8f === undefined) delete RUNTIME_ENV.DATA_ADAPTER;
       else RUNTIME_ENV.DATA_ADAPTER = adapterBefore8f;
+    }
+  }
+
+  // 8g. Phase-1.5 messaging write cutover — conversations & messages persisted
+  // onto the PostgreSQL adapter (A6 wave). Runs against the live DB like 8f
+  // (prisma-backed) and SKIPS cleanly when PostgreSQL is unreachable so CI
+  // without a DB stays green. Every probe row (messages / conversations /
+  // notifications, in-memory mirror + DB) is deleted/restored afterwards.
+  console.log("[TEST 8g] Testing Phase-1.5 messaging write cutover (PostgreSQL adapter)...");
+  {
+    let pgReachable8g = false;
+    try {
+      await pgDb.prisma.$queryRaw`SELECT 1`;
+      pgReachable8g = true;
+    } catch (dbErr) {
+      console.warn(
+        "[TEST 8g] SKIPPED — PostgreSQL unreachable in this environment:",
+        String(dbErr).slice(0, 120)
+      );
+    }
+
+    if (pgReachable8g) {
+      const messagesRoute8g = await import("../../src/app/api/messages/route");
+      const notificationsRoute8g = await import("../../src/app/api/notifications/route");
+      const notifications8g = notifications8f; // same engine module surface
+      const events8g = await import("../../src/modules/messaging/events");
+
+      function pgMessageRequest(
+        url: string,
+        method: string,
+        body?: unknown,
+        cookie?: string
+      ) {
+        return new NextRequest(url, {
+          method,
+          headers: {
+            "content-type": "application/json",
+            ...(cookie ? { cookie } : {}),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        });
+      }
+
+      /**
+       * A REAL seeded greenfield seller session (the DB row exists) that is a
+       * non-participant of the buyer's Acme/Bharat threads — drives the 403
+       * participant gate without tripping the stale-session guard.
+       */
+      function foreignSellerCookie(): string {
+        const token = createSessionToken({
+          id: "usr_greenfield-agro",
+          phoneNumber: "+919800000099",
+          fullName: "Greenfield Agro Seller",
+          role: "SELLER",
+          businessId: "greenfield-agro",
+        });
+        return `mo_session=${token}`;
+      }
+
+      const adapterBefore8g = RUNTIME_ENV.DATA_ADAPTER;
+      const mirrorNotifications8g = structuredClone(notifications8g.IN_MEMORY_NOTIFICATIONS);
+      const baselineConversationCount = await pgDb.prisma.conversation.count();
+      const baselineMessageCount = await pgDb.prisma.message.count();
+      const baselineNotificationCount = await pgDb.prisma.notification.count();
+      // Sweep floor: any message row in the seeded threads created AFTER this
+      // timestamp is by construction a probe of this battery — the finally
+      // block purges them even when a mid-battery crash skips the explicit
+      // id collection (previously left stale probe rows behind).
+      const probeFloor8g = new Date();
+      // th-1/th-4's thread previews are mutated by the buyer-post probes and
+      // restored verbatim in the finally block (values are not covered by
+      // counts, so a swept row can still leave preview residue behind).
+      const th1Before = await pgDb.prisma.conversation.findUnique({ where: { id: "th-1" } });
+      const th4Before = await pgDb.prisma.conversation.findUnique({ where: { id: "th-4" } });
+
+      /** Probe rows created by this battery — swept in the finally block. */
+      const probeConversationIds: string[] = [];
+      const probeMessageIds: string[] = [];
+      const probeNotificationIds: string[] = [];
+
+      let unsubscribe8g: (() => void) | null = null;
+
+      RUNTIME_ENV.DATA_ADAPTER = "postgres";
+      try {
+        // --- 8g.1 Anonymous privacy posture: no threads leak without a session.
+        const anonBoard = await messagesRoute8g.GET(
+          new NextRequest("http://localhost:3000/api/messages")
+        );
+        assert.strictEqual(anonBoard.status, 200, "Anonymous board GET stays 200 (empty-inbox posture)");
+        assert.deepStrictEqual(await anonBoard.json(), { success: true, data: [] }, "Unauthorized users cannot read any conversation");
+        const anonThreadRead = await messagesRoute8g.GET(
+          new NextRequest("http://localhost:3000/api/messages?conversationId=th-1")
+        );
+        assert.strictEqual(anonThreadRead.status, 401, "Anonymous single-thread reads are refused");
+        assert.strictEqual((await anonThreadRead.json()).error.code, "UNAUTHORIZED");
+
+        // --- 8g.2 Sessioned board serves the seeded demo threads (1:1 map).
+        const ownerBoard = await messagesRoute8g.GET(
+          new NextRequest("http://localhost:3000/api/messages", { headers: { cookie: ownerCookie() } })
+        );
+        assert.strictEqual(ownerBoard.status, 200);
+        const ownerBoardJson = await ownerBoard.json();
+        assert.strictEqual(ownerBoardJson.success, true);
+        const board = ownerBoardJson.data as Array<{
+          id: string;
+          partner: string;
+          item: string;
+          lastMsg: string;
+          time: string;
+          verified?: boolean;
+          messages: Array<{ id: string; senderId: string; content: string; createdAt: string }>;
+        }>;
+        assert.ok(board.length >= 4, "Board must surface the seeded threads");
+        const acmeThread = board.find((t) => t.id === "th-1");
+        assert.ok(acmeThread, "Seeded thread th-1 must persist through the cutover");
+        assert.strictEqual(acmeThread!.partner, "Acme Textiles Pvt. Ltd.", "Partner resolves from the seller business join");
+        assert.strictEqual(acmeThread!.item, "500 Cotton T-Shirts Plain", "Subject (item context) maps into the payload");
+        assert.strictEqual(acmeThread!.verified, true, "VERIFIED businesses flag the badge");
+        assert.strictEqual(acmeThread!.messages.length, 3, "Seeded messages load with the thread");
+        assert.strictEqual(acmeThread!.lastMsg, th1Before!.lastMessagePreview);
+        for (const field of ["id", "senderId", "senderName", "content", "createdAt"] as const) {
+          assert.ok(field in acmeThread!.messages[0], `Message payload keeps the MessageItem field ${field}`);
+        }
+        const southlineThread = board.find((t) => t.id === "th-2");
+        assert.ok(southlineThread && southlineThread!.partner === "Southline Engineering");
+        const bharatThread = board.find((t) => t.id === "th-4");
+        assert.ok(bharatThread && bharatThread!.partner === "Bharat Fasteners & Alloys Ltd.");
+
+        // --- 8g.3 Single-conversation reads: participant ladder 401/403/404/200.
+        const attackerRead = await messagesRoute8g.GET(
+          new NextRequest("http://localhost:3000/api/messages?conversationId=th-1", {
+            headers: { cookie: attackerCookie() },
+          })
+        );
+        assert.strictEqual(attackerRead.status, 403, "Non-participant sessions cannot read a thread");
+        assert.strictEqual((await attackerRead.json()).error.code, "FORBIDDEN");
+        const unknownRead = await messagesRoute8g.GET(
+          new NextRequest("http://localhost:3000/api/messages?conversationId=conv-does-not-exist", {
+            headers: { cookie: ownerCookie() },
+          })
+        );
+        assert.strictEqual(unknownRead.status, 404);
+        assert.strictEqual((await unknownRead.json()).error.code, "NOT_FOUND");
+        const ownerRead = await messagesRoute8g.GET(
+          new NextRequest("http://localhost:3000/api/messages?conversationId=th-1", {
+            headers: { cookie: ownerCookie() },
+          })
+        );
+        assert.strictEqual(ownerRead.status, 200);
+        const ownerReadJson = await ownerRead.json();
+        assert.ok(Array.isArray(ownerReadJson.data) && ownerReadJson.data.length === 3, "Owner reads the thread message history");
+        assert.strictEqual(ownerReadJson.data[0].id, "msg-1");
+
+        // Seller-session partner view: the business owner reads its own thread.
+        const sellerRead = await messagesRoute8g.GET(
+          new NextRequest("http://localhost:3000/api/messages?conversationId=th-4", {
+            headers: { cookie: sellerSelfCookie() },
+          })
+        );
+        assert.strictEqual(sellerRead.status, 200, "The supplier side of the thread may read it");
+        assert.strictEqual((await sellerRead.json()).data.length, 1);
+
+        // --- 8g.4 ?with= lazy resume keyed (buyer, business, subject).
+        const beforeResumeCount = await pgDb.prisma.conversation.count();
+        const resumeRes = await messagesRoute8g.GET(
+          new NextRequest(
+            `http://localhost:3000/api/messages?with=${encodeURIComponent("Southline Engineering")}`,
+            { headers: { cookie: ownerCookie() } }
+          )
+        );
+        assert.strictEqual(resumeRes.status, 200);
+        const resumeJson = await resumeRes.json();
+        const resumedThread = (resumeJson.data as Array<{ id: string; partner: string; item: string; lastMsg: string }>).find(
+          (t) => t.partner === "Southline Engineering" && t.item === "Direct Inquiry"
+        );
+        assert.ok(resumedThread, "No matching (buyer, business, '') thread existed yet — ?with= lazily creates it");
+        assert.strictEqual(resumedThread!.lastMsg, "Conversation started");
+        const afterResumeCount = await pgDb.prisma.conversation.count();
+        assert.strictEqual(afterResumeCount, beforeResumeCount + 1, "The resume thread persists once");
+        probeConversationIds.push(resumedThread!.id);
+        const resumedRow = await pgDb.prisma.conversation.findUnique({ where: { id: resumedThread!.id } });
+        assert.ok(resumedRow, "Resume row exists in conversations");
+        assert.strictEqual(resumedRow!.buyerUserId, "usr_buyer_delhi", "Buyer participant = session user id (ADR-007)");
+        assert.strictEqual(resumedRow!.sellerBusinessId, "southline-engineering", "Seller participant = business profile id");
+        assert.strictEqual(resumedRow!.subject, "", "Generic resume threads key on the empty subject");
+
+        // Repeat resume → reuse, no duplicate row (dedupe at the canonical key).
+        await messagesRoute8g.GET(
+          new NextRequest(
+            `http://localhost:3000/api/messages?with=${encodeURIComponent("Southline Engineering")}`,
+            { headers: { cookie: ownerCookie() } }
+          )
+        );
+        assert.strictEqual(await pgDb.prisma.conversation.count(), afterResumeCount, "Repeat ?with= never duplicates the thread");
+
+        // Unresolvable partner names create nothing (no fabricated FKs).
+        const noPartnerBoard = await messagesRoute8g.GET(
+          new NextRequest(`http://localhost:3000/api/messages?with=${encodeURIComponent("Nonexistent Industries Ultd")}`, {
+            headers: { cookie: ownerCookie() },
+          })
+        );
+        assert.strictEqual(noPartnerBoard.status, 200);
+        assert.strictEqual(await pgDb.prisma.conversation.count(), afterResumeCount, "Unknown partner names never create thread rows");
+
+        // --- 8g.5 POST ladder (validation + auth) over the live tables.
+        const emptyContent = await messagesRoute8g.POST(
+          pgMessageRequest("http://localhost:3000/api/messages", "POST", { content: "   " }, ownerCookie())
+        );
+        assert.strictEqual(emptyContent.status, 400, "Empty content is a VALIDATION_ERROR");
+        assert.strictEqual((await emptyContent.json()).error.code, "VALIDATION_ERROR");
+
+        const anonPost = await messagesRoute8g.POST(
+          pgMessageRequest("http://localhost:3000/api/messages", "POST", { content: "hi", conversationId: "th-1" })
+        );
+        assert.strictEqual(anonPost.status, 401, "Cookie-less postgres POST is the registered-account gate");
+        assert.strictEqual((await anonPost.json()).error.code, "UNAUTHORIZED");
+
+        const staleSessionPost = await messagesRoute8g.POST(
+          pgMessageRequest("http://localhost:3000/api/messages", "POST", { content: "stale", conversationId: "th-1" }, attackerCookie())
+        );
+        assert.strictEqual(staleSessionPost.status, 401, "Sessions whose user is gone from the DB cannot bind the sender FK");
+        assert.strictEqual((await staleSessionPost.json()).error.code, "UNAUTHORIZED");
+
+        const unknownConvPost = await messagesRoute8g.POST(
+          pgMessageRequest("http://localhost:3000/api/messages", "POST", { content: "hi", conversationId: "conv-does-not-exist" }, ownerCookie())
+        );
+        assert.strictEqual(unknownConvPost.status, 404);
+        assert.strictEqual((await unknownConvPost.json()).error.code, "NOT_FOUND");
+
+        const foreignPost = await messagesRoute8g.POST(
+          pgMessageRequest("http://localhost:3000/api/messages", "POST", { content: "intrusion attempt", conversationId: "th-1" }, foreignSellerCookie())
+        );
+        assert.strictEqual(foreignPost.status, 403, "Non-participant sessions cannot post into a thread");
+        assert.strictEqual((await foreignPost.json()).error.code, "FORBIDDEN");
+        assert.strictEqual(await pgDb.prisma.message.count(), baselineMessageCount, "403 must not insert anything");
+
+        // --- 8g.6 Buyer posts into the seeded th-1: transactional write + SSE fan-out.
+        const busSeen8g: MessageStreamEvent[] = [];
+        unsubscribe8g = events8g.subscribeToMessageEvents((event) => busSeen8g.push(event));
+
+        const buyerPost = await messagesRoute8g.POST(
+          pgMessageRequest(
+            "http://localhost:3000/api/messages",
+            "POST",
+            { conversationId: "th-1", content: "A6 Phase-1.5 DB write probe — dispatch date please?" },
+            ownerCookie()
+          )
+        );
+        assert.strictEqual(buyerPost.status, 200, "Participant posts into the thread");
+        const buyerPostJson = await buyerPost.json();
+        assert.strictEqual(buyerPostJson.data.conversationId, "th-1");
+        assert.strictEqual(buyerPostJson.data.senderId, "usr_buyer_delhi", "Sender binds the session user FK");
+        assert.strictEqual(buyerPostJson.data.senderName, "Rajiv Sharma", "Buyer display name is the session fullName");
+        const probeTh1MessageId: string = buyerPostJson.data.id;
+        probeMessageIds.push(probeTh1MessageId);
+
+        const persistedRow = await pgDb.prisma.message.findUnique({ where: { id: probeTh1MessageId } });
+        assert.ok(persistedRow, "Message row persisted on the messages table");
+        assert.strictEqual(persistedRow!.conversationId, "th-1");
+        assert.strictEqual(persistedRow!.content, "A6 Phase-1.5 DB write probe — dispatch date please?");
+        assert.strictEqual(persistedRow!.isRead, false, "Fresh messages are unread");
+        const th1AfterPost = await pgDb.prisma.conversation.findUnique({ where: { id: "th-1" } });
+        assert.strictEqual(th1AfterPost!.lastMessagePreview, "A6 Phase-1.5 DB write probe — dispatch date please?", "Thread preview updated transactionally");
+
+        const th1ProbeEvent = busSeen8g.filter(
+          (e) => e.conversationId === "th-1" && e.message.id === probeTh1MessageId
+        );
+        assert.strictEqual(th1ProbeEvent.length, 1, "DB-backed publishes reach the in-process bus exactly once");
+        assert.strictEqual(th1ProbeEvent[0].type, "message.created");
+        assert.strictEqual(th1ProbeEvent[0].partner, "Acme Textiles Pvt. Ltd.");
+        assert.strictEqual(th1ProbeEvent[0].item, "500 Cotton T-Shirts Plain");
+
+        // Buyer post → supplier side notified on the REAL business mailbox.
+        const postNotification = notifications8g.IN_MEMORY_NOTIFICATIONS.find(
+          (n) => n.dedupeKey === `message:${probeTh1MessageId}:acme-textiles`
+        );
+        assert.ok(postNotification, "MESSAGE_NEW notification uses the real biz mailbox key (acme-textiles)");
+        assert.strictEqual(postNotification!.recipientId, "acme-textiles");
+        assert.strictEqual(postNotification!.recipientKind, "BUSINESS");
+
+        // Seller-session reply through the route: side-resolved + display parity
+        const sellerPost = await messagesRoute8g.POST(
+          pgMessageRequest(
+            "http://localhost:3000/api/messages",
+            "POST",
+            { conversationId: "th-1", content: "A6 probe reply — dispatch is 5 working days from PO confirmation." },
+            foreignSellerCookie() // greenfield ≠ acme → participant gate first
+          )
+        );
+        assert.strictEqual(sellerPost.status, 403, "Foreign sellers cannot reply inside another business's thread");
+
+        // --- 8g.7 Supplier reply direction → buyer mailbox (real usr-* id).
+        const supplierReply = notifications8g.notifyNewMessage(
+          {
+            id: "msg-8g-supplier-reply",
+            conversationId: "th-1",
+            senderId: "usr_acme-textiles",
+            senderName: "Acme Textiles Pvt. Ltd.",
+            content: "Dispatch is 5 working days from PO confirmation.",
+            createdAt: new Date().toISOString(),
+          },
+          {
+            conversationId: "th-1",
+            partner: "Acme Textiles Pvt. Ltd.",
+            conversationBuyerId: "usr_buyer_delhi",
+            senderSide: "SELLER",
+          }
+        );
+        assert.strictEqual(supplierReply.recipientId, "usr_buyer_delhi", "Supplier replies resolve the thread's real buyer id");
+        probeNotificationIds.push(supplierReply.id);
+
+        // Duplicate replay of the same event → exactly one notification row.
+        notifications8g.notifyNewMessage(
+          {
+            id: "msg-8g-supplier-reply",
+            conversationId: "th-1",
+            senderId: "usr_acme-textiles",
+            senderName: "Acme Textiles Pvt. Ltd.",
+            content: "Dispatch is 5 working days from PO confirmation.",
+            createdAt: new Date().toISOString(),
+          },
+          { conversationId: "th-1", partner: "Acme Textiles Pvt. Ltd.", conversationBuyerId: "usr_buyer_delhi", senderSide: "SELLER" }
+        );
+        assert.strictEqual(
+          notifications8g.IN_MEMORY_NOTIFICATIONS.filter((n) => n.dedupeKey === supplierReply.dedupeKey).length,
+          1,
+          "Duplicate events never duplicate notifications"
+        );
+
+        // Settle the fire-and-forget persistence and verify the DB mirror.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        for (const record of notifications8g.IN_MEMORY_NOTIFICATIONS.filter(
+          (n) =>
+            n.dedupeKey === `message:${probeTh1MessageId}:acme-textiles` ||
+            n.dedupeKey === "message:msg-8g-supplier-reply:usr_buyer_delhi"
+        )) {
+          probeNotificationIds.push(record.id);
+          const mirrored = await pgDb.prisma.notification.findUnique({ where: { dedupeKey: record.dedupeKey } });
+          assert.ok(mirrored, `Notification ${record.dedupeKey} persists to the notifications table`);
+          assert.strictEqual(mirrored!.recipientId, record.recipientId);
+        }
+
+        // --- 8g.8 Buyer posts into th-4 → Bharat mailbox unread + mark-read.
+        const beforeBharatUnread = await pgDb.prisma.notification.count({
+          where: { recipientId: "biz-bharat-fasteners", read: false },
+        });
+        const sellerThreadPost = await messagesRoute8g.POST(
+          pgMessageRequest(
+            "http://localhost:3000/api/messages",
+            "POST",
+            { conversationId: "th-4", content: "A6 probe — quoting followup for the bolts RFQ" },
+            ownerCookie()
+          )
+        );
+        assert.strictEqual(sellerThreadPost.status, 200);
+        const sellerThreadPostJson = await sellerThreadPost.json();
+        probeMessageIds.push(sellerThreadPostJson.data.id);
+        // The mirror persists fire-and-forget — poll briefly instead of
+        // reading the count on the first tick (race that made this battery
+        // flaky between runs).
+        let bharatUnreadAfter = 0;
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          bharatUnreadAfter = await pgDb.prisma.notification.count({
+            where: { recipientId: "biz-bharat-fasteners", read: false },
+          });
+          if (bharatUnreadAfter >= beforeBharatUnread + 1) break;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        assert.ok(
+          bharatUnreadAfter >= beforeBharatUnread + 1,
+          "MESSAGE_NEW persisted unread for the supplier business mailbox"
+        );
+
+        const sellerFeed8g = await notificationsRoute8g.GET(
+          pgMessageRequest("http://localhost:3000/api/notifications", "GET", undefined, sellerSelfCookie())
+        );
+        const sellerFeed8gJson = await sellerFeed8g.json();
+        assert.strictEqual(sellerFeed8gJson.success, true);
+        assert.ok(sellerFeed8gJson.data.unread >= 1, "The supplier session's unread badge reflects the business mailbox");
+        const sellerMarkRead = await notificationsRoute8g.PATCH(
+          pgMessageRequest("http://localhost:3000/api/notifications", "PATCH", {}, sellerSelfCookie())
+        );
+        const sellerMarkReadJson = await sellerMarkRead.json();
+        assert.strictEqual(sellerMarkReadJson.success, true);
+        assert.strictEqual(sellerMarkReadJson.data.unread, 0, "Mark-all-read zeroes the DB unread count");
+        const unreadDbAfter = await pgDb.prisma.notification.count({
+          where: { recipientId: "biz-bharat-fasteners", read: false },
+        });
+        assert.strictEqual(unreadDbAfter, 0, "Read-state persists on notifications rows");
+
+        const buyerFeed8g = await notificationsRoute8g.GET(
+          pgMessageRequest("http://localhost:3000/api/notifications", "GET", undefined, ownerCookie())
+        );
+        const buyerFeed8gJson = await buyerFeed8g.json();
+        assert.ok(
+          (buyerFeed8gJson.data.notifications as Array<{ id: string }>).some((n) => n.id === supplierReply.id),
+          "Buyer feed lists the mirrored supplier reply notification"
+        );
+        assert.ok((buyerFeed8gJson.data.unread as number) >= 1, "Buyer unread counts the reply");
+
+        // Lazy-thread POST path: unknown id + partner resumes the '' row and sends.
+        const lazyPost = await messagesRoute8g.POST(
+          pgMessageRequest(
+            "http://localhost:3000/api/messages",
+            "POST",
+            {
+              conversationId: "conv-does-not-exist",
+              partner: "Southline Engineering",
+              item: "Direct Inquiry",
+              content: "A6 lazy-thread probe — do you offer motor installation?",
+            },
+            ownerCookie()
+          )
+        );
+        assert.strictEqual(lazyPost.status, 200, "Unknown id + resolvable partner resumes/find-or-creates");
+        const lazyPostJson = await lazyPost.json();
+        assert.strictEqual(lazyPostJson.data.conversationId, resumedThread!.id, "The lazy send lands in the canonical '' thread");
+        const lazyRow = await pgDb.prisma.message.findUnique({ where: { id: lazyPostJson.data.id } });
+        assert.ok(lazyRow, "Lazy-thread message persisted");
+        assert.strictEqual(lazyRow!.senderName, "Rajiv Sharma");
+        probeMessageIds.push(lazyRow!.id);
+        assert.strictEqual(
+          await pgDb.prisma.conversation.count(),
+          afterResumeCount,
+          "Lazy sends never fork extra threads — the canonical key converges"
+        );
+      } finally {
+        // Probe cleanup: probe messages (explicit ids + floor net in the
+        // seeded threads), the probe conversations, mirrored notification
+        // rows (explicit ids + dedupe-key prefixes), then the in-memory
+        // mirror restore + adapter restore — identical posture 8f.
+        try {
+          for (const messageId of probeMessageIds) {
+            await pgDb.prisma.message.deleteMany({ where: { id: messageId } });
+            // Every message probe mirrors a MESSAGE_NEW notification keyed
+            // `message:<messageId>:<recipient>` — purge its whole prefix so
+            // partner/supplier-side mirrors are never missed.
+            await pgDb.prisma.notification.deleteMany({
+              where: { dedupeKey: { startsWith: `message:${messageId}:` } },
+            });
+          }
+          // Crash-resilient floor net: seed-thread messages newer than the
+          // battery start are probe rows by construction (crashes mid-battery
+          // previously skipped the explicit id push and left rows behind).
+          await pgDb.prisma.message.deleteMany({
+            where: { createdAt: { gt: probeFloor8g }, conversationId: { in: ["th-1", "th-2", "th-3", "th-4"] } },
+          });
+          // ...and their mirrored MESSAGE_NEW rows (id collection cannot run
+          // when a mid-battery crash skips `probeMessageIds.push`).
+          await pgDb.prisma.notification.deleteMany({
+            where: { dedupeKey: { startsWith: "message:" }, createdAt: { gt: probeFloor8g } },
+          });
+          // The in-memory supplier-reply probe mirrors under a fixed key.
+          await pgDb.prisma.notification.deleteMany({
+            where: { dedupeKey: { startsWith: "message:msg-8g-supplier-reply:" } },
+          });
+          if (th1Before) {
+            await pgDb.prisma.conversation.update({
+              where: { id: "th-1" },
+              data: { lastMessagePreview: th1Before.lastMessagePreview, lastMessageAt: th1Before.lastMessageAt },
+            });
+          }
+          if (th4Before) {
+            await pgDb.prisma.conversation.update({
+              where: { id: "th-4" },
+              data: { lastMessagePreview: th4Before.lastMessagePreview, lastMessageAt: th4Before.lastMessageAt },
+            });
+          }
+          for (const conversationId of probeConversationIds) {
+            await pgDb.prisma.message.deleteMany({ where: { conversationId } });
+            await pgDb.prisma.conversation.deleteMany({ where: { id: conversationId } });
+          }
+          for (const notificationId of probeNotificationIds) {
+            await pgDb.prisma.notification.deleteMany({ where: { id: notificationId } });
+          }
+        } catch (sweepErr) {
+          console.warn("[TEST 8g] Probe sweep encountered a DB error:", sweepErr);
+        }
+        try {
+          const sweptConversationCount = await pgDb.prisma.conversation.count();
+          const sweptMessageCount = await pgDb.prisma.message.count();
+          const sweptNotificationCount = await pgDb.prisma.notification.count();
+          if (sweptConversationCount !== baselineConversationCount) {
+            const leftovers = await pgDb.prisma.conversation.findMany({
+              select: { id: true, subject: true, sellerBusinessId: true, lastMessagePreview: true },
+            });
+            console.warn("[TEST 8g] WARNING: conversation sweep did not restore seed counts:", sweptConversationCount, "!=", baselineConversationCount, JSON.stringify(leftovers.slice(0, 10)));
+          }
+          if (sweptMessageCount !== baselineMessageCount) {
+            const leftovers = await pgDb.prisma.message.findMany({
+              select: { id: true, conversationId: true, senderName: true, content: true },
+            });
+            console.warn("[TEST 8g] WARNING: message sweep did not restore seed counts:", sweptMessageCount, "!=", baselineMessageCount, JSON.stringify(leftovers.slice(0, 10)));
+          }
+          if (sweptNotificationCount !== baselineNotificationCount) {
+            const leftovers = await pgDb.prisma.notification.findMany({ select: { dedupeKey: true, recipientId: true } });
+            console.warn("[TEST 8g] WARNING: notification sweep did not restore seed counts:", sweptNotificationCount, "!=", baselineNotificationCount, JSON.stringify(leftovers.slice(0, 10)));
+          }
+        } catch (countErr) {
+          console.warn("[TEST 8g] Probe count verification failed:", countErr);
+        }
+        try {
+          unsubscribe8g?.();
+        } catch {
+          // listener already detached
+        }
+        notifications8g.IN_MEMORY_NOTIFICATIONS.length = 0;
+        notifications8g.IN_MEMORY_NOTIFICATIONS.push(...mirrorNotifications8g);
+        if (adapterBefore8g === undefined) delete RUNTIME_ENV.DATA_ADAPTER;
+        else RUNTIME_ENV.DATA_ADAPTER = adapterBefore8g;
+      }
     }
   }
 
