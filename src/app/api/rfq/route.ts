@@ -3,6 +3,10 @@ import { IN_MEMORY_RFQS, BuyRequirementItem } from "@/data/rfq/store";
 import { verifySessionToken } from "@/lib/auth/session";
 import type { SessionUser } from "@/lib/auth/session";
 import { maskSellerContact, resolveDemoSession } from "@/lib/auth/demo-session";
+import {
+  requireRegisteredSessionUser,
+  unregisteredSessionResponse,
+} from "@/lib/auth/session-user";
 import { getActiveDataAdapter } from "@/lib/db";
 import {
   RfqServiceError,
@@ -108,6 +112,18 @@ export async function POST(request: NextRequest) {
     const user = token ? verifySessionToken(token) : null;
 
     if (getActiveDataAdapter() === "postgres") {
+      // [D4-b / ADR-009] A validly-signed cookie whose `users` row is gone
+      // (deleted account / stale cookie) cannot bind the
+      // BuyRequirement.buyerId foreign key — answer the canonical clean 401
+      // instead of letting the insert fail as a P2003 500. The check runs
+      // only for real cookie sessions (anonymous probes keep their original
+      // ladder below) and only in the postgres posture (helper-gated).
+      if (user) {
+        const registration = await requireRegisteredSessionUser(request);
+        if (registration.status === "unregistered") {
+          return unregisteredSessionResponse();
+        }
+      }
       // [A5 / Phase-1.5] Table-backed RFQ creation. The request session is the
       // buyer identity, so the ownership contract
       // BuyRequirement.buyerId === sessionUser.id holds for every row this

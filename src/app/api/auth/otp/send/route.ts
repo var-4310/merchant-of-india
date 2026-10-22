@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { generateAndSendOtp } from "@/lib/auth/otp";
+import { OtpDeliveryError, generateAndSendOtp } from "@/lib/auth/otp";
 
 export async function POST(request: Request) {
   try {
@@ -15,13 +15,6 @@ export async function POST(request: Request) {
 
     const result = await generateAndSendOtp(phoneNumber);
 
-    if (!result.success) {
-      return NextResponse.json(
-        { success: false, error: { code: "OTP_FAILED", message: result.message } },
-        { status: 400 }
-      );
-    }
-
     return NextResponse.json({
       success: true,
       data: {
@@ -30,8 +23,21 @@ export async function POST(request: Request) {
       },
     });
   } catch (error) {
+    // [D4-a / ADR-009] The auth-OTP posture contract is API-typed: invalid
+    // numbers and undeliverable production postures map code+status verbatim
+    // (e.g. 503 SMS_PROVIDER_NOT_CONFIGURED) instead of silently minting a
+    // deliverable-less code.
+    if (error instanceof OtpDeliveryError) {
+      return NextResponse.json(
+        { success: false, error: { code: error.code, message: error.message } },
+        { status: error.status }
+      );
+    }
+    // [D5] Full trace stays server-side; the envelope never echoes
+    // driver/library internals to the client.
+    console.error("[api/auth/otp/send] failed:", error);
     return NextResponse.json(
-      { success: false, error: { code: "SERVER_ERROR", message: "Failed to send OTP.", details: String(error) } },
+      { success: false, error: { code: "SERVER_ERROR", message: "Failed to send OTP." } },
       { status: 500 }
     );
   }

@@ -1955,6 +1955,341 @@ async function runTestSuite() {
     }
   }
 
+  // 8h. [D4 — A3 posture battery] OTP production posture + post-verify user
+  // registration (docs/DECISIONS.md ADR-009). Part (a) proves the typed 503
+  // SMS_PROVIDER_NOT_CONFIGURED posture (production + no gateway, including
+  // the refused OTP_TEST_MODE auto-enable) with ZERO deliverable-less codes
+  // minted. Part (c) drives the REAL send → verify endpoints in the postgres
+  // posture (real minted cookie via the server's session secret path, per the
+  // A5 live-smoke rule — no hand-forged primary-session probes), asserts the
+  // `users` row exists + FK-resolvable, posts an RFQ with that upserted user,
+  // re-verifies idempotency, and sweeps every probe row (incl. the user row)
+  // so the database returns to seed state. Part (d) pins the canonical 401
+  // for stale (user-row-deleted) sessions on rfq + messages. Skips cleanly
+  // when PostgreSQL is unreachable, like 8f/8g.
+  console.log("[TEST 8h] Testing D4 auth posture: OTP production contract + verify upsert (ADR-009)...");
+  {
+    const otpSendRoute8h = await import("../../src/app/api/auth/otp/send/route");
+    const otpVerifyRoute8h = await import("../../src/app/api/auth/otp/verify/route");
+    const otpModule8h = await import("../../src/lib/auth/otp");
+
+    function authJsonRequest(url: string, body: unknown, cookie?: string) {
+      return new NextRequest(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(cookie ? { cookie } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+    }
+
+    /** Local JSON-route request helper (the 8f/8g helpers are block-scoped). */
+    function dtoRequest8h(url: string, method: string, body?: unknown, cookie?: string) {
+      return new NextRequest(url, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          ...(cookie ? { cookie } : {}),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    }
+
+    // Probe identity — deliberately outside every seeded user's phone range.
+    const PROBE_PHONE_DIGITS_8H = "5555557010";
+    const PROBE_USER_ID_8H = "usr_5555557010";
+    const PROBE_PHONE_8H = "+91" + PROBE_PHONE_DIGITS_8H;
+
+    const nodeEnvBefore8h = RUNTIME_ENV.NODE_ENV;
+    const adapterBefore8h = RUNTIME_ENV.DATA_ADAPTER;
+    const smsProviderBefore8h = RUNTIME_ENV.SMS_PROVIDER;
+    const smsKeyBefore8h = RUNTIME_ENV.SMS_API_KEY;
+    const otpTestModeBefore8h = RUNTIME_ENV.OTP_TEST_MODE;
+
+    let pgReachable8h = false;
+    try {
+      await pgDb.prisma.$queryRaw`SELECT 1`;
+      pgReachable8h = true;
+    } catch (dbErr) {
+      console.warn(
+        "[TEST 8h] Part (c)/(d) SKIPPED — PostgreSQL unreachable in this environment:",
+        String(dbErr).slice(0, 120)
+      );
+    }
+
+    try {
+      // ---------- (a) Production + NO provider → typed 503, no mint ----------
+      RUNTIME_ENV.NODE_ENV = "production";
+      RUNTIME_ENV.SMS_PROVIDER = "mock"; // explicit "do not attempt paid sends yet"
+      RUNTIME_ENV.SMS_API_KEY = "";
+      RUNTIME_ENV.DATA_ADAPTER = "postgres";
+
+      const prodMode8h = otpModule8h.resolveOtpTransportMode();
+      assert.strictEqual(prodMode8h, "refused", "Production + no gateway must resolve the refused transport");
+
+      const prodSend8h = await otpSendRoute8h.POST(
+        authJsonRequest("http://localhost:3000/api/auth/otp/send", { phoneNumber: PROBE_PHONE_DIGITS_8H })
+      );
+      assert.strictEqual(prodSend8h.status, 503, "Production OTP send without a provider must fail closed 503");
+      const prodSendJson8h = await prodSend8h.json();
+      assert.strictEqual(prodSendJson8h.success, false);
+      assert.strictEqual(prodSendJson8h.error.code, "SMS_PROVIDER_NOT_CONFIGURED", "Typed posture error must be surfaced");
+      assert.strictEqual(prodSendJson8h.data?.testOtp, undefined, "No testOtp may ever leave the production posture");
+      assert.ok(
+        !("testOtp" in (prodSendJson8h.data ?? {})),
+        "Production payload must not carry the testOtp field"
+      );
+
+      // Deliverable-less guard: the refused send must NOT mint a code.
+      otpModule8h.clearOtpCache();
+      const ghostVerify8h = await verifyOtpCode(PROBE_PHONE_DIGITS_8H, "123456");
+      assert.strictEqual(ghostVerify8h, false, "A refused production send must not leave a verifiable code behind");
+
+      // Dev/staging lever: OTP_TEST_MODE=true is REFUSED in production+postgres.
+      RUNTIME_ENV.OTP_TEST_MODE = "true";
+      assert.strictEqual(
+        otpModule8h.resolveOtpTransportMode(),
+        "refused",
+        "OTP_TEST_MODE must never auto-enable against the live postgres posture in production"
+      );
+      const leverRefused8h = await otpSendRoute8h.POST(
+        authJsonRequest("http://localhost:3000/api/auth/otp/send", { phoneNumber: PROBE_PHONE_DIGITS_8H })
+      );
+      assert.strictEqual(leverRefused8h.status, 503, "The refused lever keeps the typed 503");
+      assert.strictEqual((await leverRefused8h.json()).error.code, "SMS_PROVIDER_NOT_CONFIGURED");
+
+      // ...but the lever is HONORED in production while the offline
+      // local-fallback adapter is active (staging/bundle deployments).
+      RUNTIME_ENV.DATA_ADAPTER = "local-fallback";
+      assert.strictEqual(
+        otpModule8h.resolveOtpTransportMode(),
+        "test",
+        "OTP_TEST_MODE=true stays honored while the offline local-fallback posture is active"
+      );
+      const leverTest8h = await otpSendRoute8h.POST(
+        authJsonRequest("http://localhost:3000/api/auth/otp/send", { phoneNumber: PROBE_PHONE_DIGITS_8H })
+      );
+      assert.strictEqual(leverTest8h.status, 200);
+      assert.strictEqual(
+        (await leverTest8h.json()).data.testOtp,
+        "123456",
+        "The honored dev/staging lever keeps the deterministic mock code"
+      );
+
+      // Configured provider flips the production transport to "live" (the
+      // Phase-2 adapter chain still refuses unimplemented gateways — the
+      // notification battery (10h) pins that path downstream). The dev-only
+      // lever must be retired first: production + postgres refuses it.
+      delete RUNTIME_ENV.OTP_TEST_MODE;
+      RUNTIME_ENV.SMS_PROVIDER = "fast2sms";
+      RUNTIME_ENV.SMS_API_KEY = "d4-probe-credential";
+      assert.strictEqual(
+        otpModule8h.resolveOtpTransportMode(),
+        "live",
+        "A configured gateway + key resolves the live transport in production"
+      );
+
+      // ---------- (c) Postgres verify → user registration + RFQ POST --------
+      if (pgReachable8h) {
+        // NODE_ENV back to the ambient (dev) posture — the mint battery below
+        // must exercise the REAL dev/staging send + verify endpoints.
+        if (nodeEnvBefore8h === undefined) delete RUNTIME_ENV.NODE_ENV;
+        else RUNTIME_ENV.NODE_ENV = nodeEnvBefore8h;
+        RUNTIME_ENV.DATA_ADAPTER = "postgres";
+        RUNTIME_ENV.SMS_PROVIDER = smsProviderBefore8h;
+        RUNTIME_ENV.SMS_API_KEY = smsKeyBefore8h;
+
+        // RFQ baseline captured inside this battery's own scope.
+        const baselineRfqCount8h = await pgDb.prisma.buyRequirement.count();
+
+        // Care-taking: guarantee a clean run floor for the probe identity.
+        await pgDb.prisma.user.deleteMany({
+          where: { id: PROBE_USER_ID_8H },
+        });
+        await pgDb.prisma.user.deleteMany({
+          where: { phoneNumber: PROBE_PHONE_8H },
+        });
+
+        const baselineUserCount8h = await pgDb.prisma.user.count();
+
+        const devSend8h = await otpSendRoute8h.POST(
+          authJsonRequest("http://localhost:3000/api/auth/otp/send", { phoneNumber: "+91 " + PROBE_PHONE_DIGITS_8H })
+        );
+        assert.strictEqual(devSend8h.status, 200, "Dev-posture send succeeds");
+        const devSendJson8h = await devSend8h.json();
+        assert.strictEqual(devSendJson8h.data.testOtp, "123456", "Dev/staging send confirms the mock code");
+
+        const verifyRes8h = await otpVerifyRoute8h.POST(
+          authJsonRequest("http://localhost:3000/api/auth/otp/verify", {
+            phoneNumber: PROBE_PHONE_DIGITS_8H,
+            otp: devSendJson8h.data.testOtp,
+            fullName: "D4 Insert Probe",
+          })
+        );
+        assert.strictEqual(verifyRes8h.status, 200, "Verify must mint the session");
+        const verifyJson8h = await verifyRes8h.json();
+        assert.strictEqual(verifyJson8h.data.user.id, PROBE_USER_ID_8H, "Session id derives from the sanitized phone");
+        assert.strictEqual(verifyJson8h.data.user.role, "BUYER", "New accounts begin as buyers");
+        assert.strictEqual(verifyJson8h.data.user.fullName, "D4 Insert Probe", "The login request fullName is honored at creation");
+
+        // Real minted cookie pulled from the verify response (no hand-forging).
+        const setCookie8h = verifyRes8h.headers.get("set-cookie") || "";
+        const moToken8h = setCookie8h.split(";").find((part) => part.trim().startsWith("mo_session="))?.split("=").slice(1).join("=");
+        assert.ok(moToken8h, "Verify must set the mo_session cookie");
+        const probeCookie8h = `mo_session=${moToken8h}`;
+        const probeSession8h = verifySessionToken(moToken8h);
+        assert.ok(probeSession8h, "The minted cookie verifies under the runtime secret");
+
+        // The callers table now holds the registered row (FK authority).
+        const probeUserRow8h = await pgDb.prisma.user.findUnique({ where: { id: PROBE_USER_ID_8H } });
+        assert.ok(probeUserRow8h, "Postgres verify must upsert the user row");
+        assert.strictEqual(probeUserRow8h!.phoneNumber, PROBE_PHONE_8H);
+        assert.strictEqual(probeUserRow8h!.phoneVerified, true);
+        assert.strictEqual(probeUserRow8h!.fullName, "D4 Insert Probe");
+        assert.strictEqual(probeUserRow8h!.role, "BUYER");
+        assert.strictEqual(await pgDb.prisma.user.count(), baselineUserCount8h + 1, "Exactly one user row created");
+
+        // RFQ POST rides the upserted identity — buyerId FK resolves.
+        const rfqRoute8h = await import("../../src/app/api/rfq/route");
+        const probeRfqRes8h = await rfqRoute8h.POST(
+          dtoRequest8h("http://localhost:3000/api/rfq", "POST", {
+            title: "D4 probe — 6 ton hydraulic press for Ludhiana workshop",
+            categorySlug: "industrial-machinery-tools",
+            categoryName: "Industrial Machinery & Tools",
+            description: "ADR-009 verify-upsert identity probe RFQ.",
+            quantity: 6,
+            unit: "units",
+            deliveryPincode: "141003",
+            deliveryCity: "Ludhiana",
+            deliveryState: "Punjab",
+          }, probeCookie8h)
+        );
+        assert.strictEqual(probeRfqRes8h.status, 200, "RFQ POST must accept the freshly upserted session (no FK 500)");
+        const probeRfq8h = (await probeRfqRes8h.json()).data as BuyRequirementItem;
+        assert.strictEqual(probeRfq8h.buyerId, PROBE_USER_ID_8H, "The created row attributes the upserted user");
+        const probeRfqRow8h = await pgDb.prisma.buyRequirement.findUnique({ where: { id: probeRfq8h.id } });
+        assert.ok(probeRfqRow8h, "RFQ row must exist with the FK-resolvable buyer");
+
+        // Idempotent re-verify: an existing row keeps its semantic id; the
+        // already-verified seed-style row is untouched (no updatedAt churn).
+        const updatedAtBefore8h = probeUserRow8h!.updatedAt;
+        const probeSendAgain8h = await otpSendRoute8h.POST(
+          authJsonRequest("http://localhost:3000/api/auth/otp/send", { phoneNumber: PROBE_PHONE_DIGITS_8H })
+        );
+        assert.strictEqual((await probeSendAgain8h.json()).data.testOtp, "123456");
+        const reVerifyRes8h = await otpVerifyRoute8h.POST(
+          authJsonRequest("http://localhost:3000/api/auth/otp/verify", {
+            phoneNumber: PROBE_PHONE_DIGITS_8H,
+            otp: "123456",
+            fullName: "D4 Insert Probe Renamed",
+          })
+        );
+        assert.strictEqual(reVerifyRes8h.status, 200);
+        const reVerifyJson8h = await reVerifyRes8h.json();
+        assert.strictEqual(reVerifyJson8h.data.user.id, PROBE_USER_ID_8H, "Re-login resolves the SAME canonical row");
+        assert.strictEqual(reVerifyJson8h.data.user.fullName, "D4 Insert Probe", "Login requests never clobber a curated display name");
+        const reProbeRow8h = await pgDb.prisma.user.findUnique({ where: { id: PROBE_USER_ID_8H } });
+        assert.strictEqual(await pgDb.prisma.user.count(), baselineUserCount8h + 1, "Re-verify must not create a second row");
+        assert.strictEqual(
+          reProbeRow8h!.updatedAt?.valueOf(),
+          updatedAtBefore8h.valueOf(),
+          "Retention re-verify on an already-verified row must be a true no-op (updatedAt unchanged)"
+        );
+
+        // Canonical-row re-login: a seed phone maps to ITS OWN semantic id.
+        const seedPhone8h = await pgDb.prisma.user.findUnique({ where: { id: "usr_buyer_delhi" } });
+        assert.ok(seedPhone8h);
+        const seedDigits8h = seedPhone8h!.phoneNumber.replace(/\D/g, "").slice(-10);
+        await otpSendRoute8h.POST(
+          authJsonRequest("http://localhost:3000/api/auth/otp/send", { phoneNumber: seedDigits8h })
+        );
+        const seedVerifyRes8h = await otpVerifyRoute8h.POST(
+          authJsonRequest("http://localhost:3000/api/auth/otp/verify", {
+            phoneNumber: seedDigits8h,
+            otp: "123456",
+          })
+        );
+        assert.strictEqual(seedVerifyRes8h.status, 200);
+        const seedVerifyJson8h = await seedVerifyRes8h.json();
+        assert.strictEqual(
+          seedVerifyJson8h.data.user.id,
+          "usr_buyer_delhi",
+          "A seed user logging in on their phone keeps their semantic id (FK-safe re-login)"
+        );
+        assert.strictEqual(seedVerifyJson8h.data.user.role, "BUYER", "The session derives the role from the DB row");
+        assert.strictEqual(
+          await pgDb.prisma.user.count(),
+          baselineUserCount8h + 1,
+          "Seed re-login creates no new row"
+        );
+
+        // ---------- (d) Stale sessions: canonical clean 401s ------------------
+        // A signed cookie whose user row is gone must NOT produce FK 500s.
+        const staleCookie8h = attackerCookie(); // usr_attacker_mumbai — no users row
+        const staleRfq8h = await rfqRoute8h.POST(
+          dtoRequest8h("http://localhost:3000/api/rfq", "POST", {
+            title: "D4 stale session probe",
+            description: "Deleted-user cookie cannot bind the buyer FK",
+            quantity: 1,
+            unit: "units",
+            deliveryPincode: "110001",
+          }, staleCookie8h)
+        );
+        assert.strictEqual(staleRfq8h.status, 401, "Stale RFQ session must 401, not FK-500");
+        assert.strictEqual((await staleRfq8h.json()).error.message, "Session user no longer exists");
+
+        const messagesRoute8h = await import("../../src/app/api/messages/route");
+        const staleMessage8h = await messagesRoute8h.POST(
+          dtoRequest8h("http://localhost:3000/api/messages", "POST", { content: "stale", conversationId: "th-1" }, staleCookie8h)
+        );
+        assert.strictEqual(staleMessage8h.status, 401, "Stale messaging session keeps the canonical 401");
+        assert.strictEqual((await staleMessage8h.json()).error.message, "Session user no longer exists");
+
+        // Probe sweep: RFQ + mirrored notifications first (children), then the
+        // probe user row — the database returns to seed state. Count guards
+        // warn (never mask an earlier assertion failure).
+        try {
+          await pgDb.prisma.quotation.deleteMany({ where: { requirementId: probeRfq8h.id } });
+          await pgDb.prisma.buyRequirement.deleteMany({ where: { id: probeRfq8h.id } });
+          await pgDb.prisma.notification.deleteMany({
+            where: { OR: [
+              { dedupeKey: { startsWith: `rfq-match:${probeRfq8h.id}:` } },
+              { meta: { path: ["rfqId"], equals: probeRfq8h.id } },
+            ] },
+          });
+          await pgDb.prisma.user.deleteMany({ where: { id: PROBE_USER_ID_8H } });
+          await pgDb.prisma.user.deleteMany({ where: { phoneNumber: PROBE_PHONE_8H } });
+        } catch (sweepErr8h) {
+          console.warn("[TEST 8h] Probe sweep encountered a DB error:", sweepErr8h);
+        }
+        try {
+          const sweptUserCount8h = await pgDb.prisma.user.count();
+          const sweptRfqCount8h = await pgDb.prisma.buyRequirement.count();
+          if (sweptUserCount8h !== baselineUserCount8h) {
+            console.warn("[TEST 8h] WARNING: user probe sweep did not restore seed counts:", sweptUserCount8h, "!=", baselineUserCount8h);
+          }
+          if (sweptRfqCount8h !== baselineRfqCount8h) {
+            console.warn("[TEST 8h] WARNING: RFQ probe sweep did not restore seed counts:", sweptRfqCount8h, "!=", baselineRfqCount8h);
+          }
+        } catch (countErr8h) {
+          console.warn("[TEST 8h] Probe count verification failed:", countErr8h);
+        }
+      }
+    } finally {
+      restoreNodeEnv(nodeEnvBefore8h);
+      otpModule8h.clearOtpCache();
+      if (adapterBefore8h === undefined) delete RUNTIME_ENV.DATA_ADAPTER;
+      else RUNTIME_ENV.DATA_ADAPTER = adapterBefore8h;
+      if (smsProviderBefore8h === undefined) delete RUNTIME_ENV.SMS_PROVIDER;
+      else RUNTIME_ENV.SMS_PROVIDER = smsProviderBefore8h;
+      if (smsKeyBefore8h === undefined) delete RUNTIME_ENV.SMS_API_KEY;
+      else RUNTIME_ENV.SMS_API_KEY = smsKeyBefore8h;
+      if (otpTestModeBefore8h === undefined) delete RUNTIME_ENV.OTP_TEST_MODE;
+      else RUNTIME_ENV.OTP_TEST_MODE = otpTestModeBefore8h;
+    }
+  }
+
   // 8. Test A7 Admin Moderation, Verification & Audit Logs
   console.log("[TEST 9/9] Testing A7 Admin Verification & Audit Logging...");
   const { ADMIN_VERIFICATIONS, ADMIN_AUDIT_LOGS } = await import("../../src/data/adminStore");

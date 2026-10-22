@@ -52,6 +52,28 @@ export interface User {
 }
 ```
 
+#### 2.1.1 Auth OTP posture contract (A3, ADR-009)
+`POST /api/auth/otp/send` serves exactly one transport by posture:
+- **dev / staging** (`NODE_ENV !== "production"`, or `OTP_TEST_MODE=true` — a dev/staging-only lever honored in production solely under the offline `local-fallback` adapter): deterministic mock code + `data.testOtp` echo.
+- **production + configured gateway** (`SMS_PROVIDER` = real gateway name + `SMS_API_KEY`): a random code is minted and delivered through the `dispatchSms()` adapter chain; `testOtp` is never emitted.
+- **production + no provider** (unset/`mock` provider or no `SMS_API_KEY`): fails closed — `503 { code: "SMS_PROVIDER_NOT_CONFIGURED" }`, no code minted/cached (`503 SMS_DISPATCH_FAILED` if a configured gateway refuses the send).
+
+`POST /api/auth/otp/verify` mints the `mo_session` HMAC cookie and (postgres posture) REGISTERS the identity into `users` keyed by phoneNumber: existing rows keep their semantic id (seed users re-login canonically; session id/fullName/role derive from row truth), new phones insert stable id `usr_<10-digit phone>` with `phoneVerified=true`, role `BUYER`, the requested `fullName` (default "Registered User"). If registration cannot persist: `503 { code: "SESSION_REGISTRY_UNAVAILABLE" }` — no credential-less session. Local-fallback keeps the byte-identical demo mint (no DB upsert). Stale sessions (deleted user row) answer the canonical `401 UNAUTHORIZED "Session user no longer exists"` on gated writes (messages, RFQ).
+```typescript
+export interface OtpSendResponse {
+  success: boolean;
+  data?: {
+    message: string;
+    testOtp?: string; // dev/staging posture ONLY
+  };
+  error?: {
+    code: "VALIDATION_ERROR" | "OTP_FAILED" | "SMS_PROVIDER_NOT_CONFIGURED"
+      | "SMS_DISPATCH_FAILED" | "SESSION_REGISTRY_UNAVAILABLE" | "INVALID_OTP" | "SERVER_ERROR";
+    message: string;
+  };
+}
+```
+
 ### 2.2 Business Profile (A4)
 ```typescript
 export type BusinessType = 'MANUFACTURER' | 'WHOLESALER' | 'DISTRIBUTOR' | 'RETAILER' | 'SERVICE_PROVIDER';

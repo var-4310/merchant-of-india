@@ -8,7 +8,7 @@ import {
 import { publishMessageEvent } from "@/modules/messaging/events";
 import { notifyNewMessage } from "@/modules/messaging/notifications";
 import { resolveDemoSession } from "@/lib/auth/demo-session";
-import { getActiveDataAdapter, prisma } from "@/lib/db";
+import { getActiveDataAdapter } from "@/lib/db";
 import {
   MessagingServiceError,
   conversationRowToThreadPayload,
@@ -18,6 +18,7 @@ import {
   loadPostgresConversation,
   sendPostgresMessage,
 } from "@/modules/messaging/messaging-postgres";
+import { requireRegisteredSessionUser, unregisteredSessionResponse } from "@/lib/auth/session-user";
 
 /**
  * [Phase-1.5 write cutover — Agent A6] Adapter-branded messaging surface.
@@ -184,19 +185,15 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // Stale sessions cannot bind the messages.senderId foreign key.
-      const dbUser = await prisma.user.findUnique({
-        where: { id: user.id },
-        select: { id: true },
-      });
-      if (!dbUser) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: { code: "UNAUTHORIZED", message: "Session user no longer exists" },
-          },
-          { status: 401 }
-        );
+      // [D4-b / ADR-009] Stale sessions cannot bind the messages.senderId
+      // foreign key — the ONE requireRegisteredSessionUser helper now runs
+      // this DB-existence gate (postgres posture only; the message stays
+      // canonical for probe parity). Fresh OTP logins now pass it too, since
+      // the verify path registers the caller into `users` (see
+      // src/lib/auth/session-user.ts).
+      const registration = await requireRegisteredSessionUser(request);
+      if (registration.status === "unregistered") {
+        return unregisteredSessionResponse();
       }
 
       const result = await sendPostgresMessage(user, {

@@ -1,8 +1,11 @@
-import { NextResponse } from "next/server";
+import { NextResponse, NextRequest } from "next/server";
 import { verifyOtpCode } from "@/lib/auth/otp";
-import { createSessionToken } from "@/lib/auth/session";
+import { createSessionToken, type SessionUser } from "@/lib/auth/session";
+import { deriveOtpSessionUserId, upsertVerifiedPhoneUser } from "@/lib/auth/session-user";
+import { getActiveDataAdapter } from "@/lib/db";
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
+  let sessionUser: SessionUser;
   try {
     const body = await request.json();
     const { phoneNumber, otp, fullName } = body;
@@ -24,14 +27,43 @@ export async function POST(request: Request) {
 
     const cleanNumber = phoneNumber.replace(/\D/g, "").slice(-10);
 
-    // Mock or DB user lookup
-    // If running in development without a connected live DB, we issue a valid signed session token
-    const sessionUser = {
-      id: "usr_" + cleanNumber,
-      phoneNumber: "+91" + cleanNumber,
-      fullName: fullName || "Registered User",
-      role: "BUYER" as const,
-    };
+    /**
+     * [D4-b / ADR-009] The minted session id MUST be FK-resolvable in the
+     * postgres posture — BuyRequirement.buyerId, Message.senderId and every
+     * other registered-identity write reference a real `users` row. Successful
+     * verifies therefore REGISTER the caller (phone number is the natural key;
+     * an existing row keeps its semantic id so seed users re-login canonically),
+     * while the local-fallback preview posture keeps the byte-identical demo
+     * mint below (no DB upsert — demo sessions stay unregistered on purpose).
+     */
+    if (getActiveDataAdapter() === "postgres") {
+      try {
+        const { user: registeredUser } = await upsertVerifiedPhoneUser(cleanNumber, fullName);
+        sessionUser = registeredUser;
+      } catch (upsertError) {
+        // Fail closed: without a registered row the session could never bind
+        // the platform's user foreign keys — issue NO credential-less login.
+        console.error("[api/auth/otp/verify] user upsert failed:", upsertError);
+        return NextResponse.json(
+          {
+            success: false,
+            error: {
+              code: "SESSION_REGISTRY_UNAVAILABLE",
+              message: "Could not register your session right now — please retry.",
+            },
+          },
+          { status: 503 }
+        );
+      }
+    } else {
+      // --- local-fallback: byte-identical pre-cutover demo mint ---
+      sessionUser = {
+        id: deriveOtpSessionUserId(cleanNumber),
+        phoneNumber: "+91" + cleanNumber,
+        fullName: fullName || "Registered User",
+        role: "BUYER",
+      };
+    }
 
     const token = createSessionToken(sessionUser);
 
@@ -56,8 +88,11 @@ export async function POST(request: Request) {
 
     return response;
   } catch (error) {
+    // [D5] Full trace stays server-side; the envelope never echoes
+    // driver/library internals to the client.
+    console.error("[api/auth/otp/verify] failed:", error);
     return NextResponse.json(
-      { success: false, error: { code: "SERVER_ERROR", message: "Verification failed.", details: String(error) } },
+      { success: false, error: { code: "SERVER_ERROR", message: "Verification failed." } },
       { status: 500 }
     );
   }
