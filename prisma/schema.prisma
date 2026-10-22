@@ -1,0 +1,353 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum UserRole {
+  BUYER
+  SELLER
+  ADMIN
+  STAFF
+}
+
+enum BusinessType {
+  MANUFACTURER
+  WHOLESALER
+  DISTRIBUTOR
+  RETAILER
+  SERVICE_PROVIDER
+}
+
+enum VerificationStatus {
+  UNVERIFIED
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+enum ListingType {
+  PRODUCT
+  SERVICE
+}
+
+enum ListingStatus {
+  DRAFT
+  PENDING_MODERATION
+  PUBLISHED
+  REJECTED
+  ARCHIVED
+}
+
+enum RFQStatus {
+  OPEN
+  QUOTED
+  CLOSED
+  CANCELLED
+}
+
+enum QuoteStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  EXPIRED
+}
+
+enum SubscriptionTier {
+  FREE
+  STARTER
+  GROWTH
+  ENTERPRISE
+}
+
+model User {
+  id            String   @id @default(uuid())
+  phoneNumber   String   @unique
+  phoneVerified Boolean  @default(false)
+  email         String?  @unique
+  emailVerified Boolean  @default(false)
+  fullName      String
+  role          UserRole @default(BUYER)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  businessProfile BusinessProfile?
+  enquiriesSent   Enquiry[]        @relation("BuyerEnquiries")
+  rfqs            BuyRequirement[]
+  messagesSent    Message[]        @relation("SentMessages")
+  reviews         Review[]
+  savedListings   SavedListing[]
+  auditLogs       AuditLog[]
+
+  @@map("users")
+}
+
+model BusinessProfile {
+  id                 String             @id @default(uuid())
+  userId             String             @unique
+  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessName       String
+  slug               String             @unique
+  businessType       BusinessType
+  description        String
+  gstin              String?
+  pan                String?
+  verificationStatus VerificationStatus @default(UNVERIFIED)
+  state              String
+  city               String
+  pincode            String
+  address            String
+  website            String?
+  logoUrl            String?
+  bannerUrl          String?
+  yearEstablished    Int?
+  employeeCount      String?
+  ratingAvg          Float              @default(0.0)
+  reviewsCount       Int                @default(0)
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  listings          Listing[]
+  enquiriesReceived Enquiry[]         @relation("SellerEnquiries")
+  quotes            Quotation[]
+  subscriptions     Subscription[]
+  verificationDocs  VerificationDoc[]
+
+  @@index([state, city])
+  @@index([verificationStatus])
+  @@map("business_profiles")
+}
+
+model Category {
+  id          String     @id @default(uuid())
+  name        String
+  slug        String     @unique
+  description String?
+  icon        String?
+  parentId    String?
+  parent      Category?  @relation("SubCategories", fields: [parentId], references: [id])
+  children    Category[] @relation("SubCategories")
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  listings Listing[]
+  rfqs     BuyRequirement[]
+
+  @@index([parentId])
+  @@map("categories")
+}
+
+model Listing {
+  id          String          @id @default(uuid())
+  businessId  String
+  business    BusinessProfile @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  title       String
+  slug        String          @unique
+  type        ListingType
+  categoryId  String
+  category    Category        @relation(fields: [categoryId], references: [id])
+  status      ListingStatus   @default(PENDING_MODERATION)
+  description String
+  images      String[]        @default([])
+
+  // Product specific fields
+  priceMin         Float?
+  priceMax         Float?
+  priceUnit        String?
+  minOrderQuantity Int?
+  supplyCapacity   String?
+  specifications   Json?
+
+  // Service specific fields
+  rateMin        Float?
+  rateMax        Float?
+  rateType       String? // HOURLY, FIXED, PER_DAY, ON_INSPECTION
+  serviceAreas   String[] @default([])
+  qualifications String[] @default([])
+
+  viewsCount     Int      @default(0)
+  enquiriesCount Int      @default(0)
+  isFeatured     Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  enquiries Enquiry[]
+  savedBy   SavedListing[]
+
+  @@index([type, status])
+  @@index([categoryId])
+  @@index([businessId])
+  @@map("listings")
+}
+
+model Enquiry {
+  id        String          @id @default(uuid())
+  listingId String?
+  listing   Listing?        @relation(fields: [listingId], references: [id], onDelete: SetNull)
+  buyerId   String
+  buyer     User            @relation("BuyerEnquiries", fields: [buyerId], references: [id], onDelete: Cascade)
+  sellerId  String
+  seller    BusinessProfile @relation("SellerEnquiries", fields: [sellerId], references: [id], onDelete: Cascade)
+  subject   String
+  message   String
+  quantity  Int?
+  unit      String?
+  isRead    Boolean         @default(false)
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  conversation Conversation?
+
+  @@index([sellerId])
+  @@index([buyerId])
+  @@map("enquiries")
+}
+
+model BuyRequirement {
+  id                   String    @id @default(uuid())
+  buyerId              String
+  buyer                User      @relation(fields: [buyerId], references: [id], onDelete: Cascade)
+  categoryId           String
+  category             Category  @relation(fields: [categoryId], references: [id])
+  title                String
+  description          String
+  quantity             Int
+  unit                 String
+  targetBudget         Float?
+  expectedDeliveryDate DateTime?
+  deliveryPincode      String
+  status               RFQStatus @default(OPEN)
+  quotesCount          Int       @default(0)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  quotes Quotation[]
+
+  @@index([status, categoryId])
+  @@index([buyerId])
+  @@map("buy_requirements")
+}
+
+model Quotation {
+  id               String          @id @default(uuid())
+  requirementId    String
+  requirement      BuyRequirement  @relation(fields: [requirementId], references: [id], onDelete: Cascade)
+  sellerBusinessId String
+  sellerBusiness   BusinessProfile @relation(fields: [sellerBusinessId], references: [id], onDelete: Cascade)
+  quoteAmount      Float
+  gstAmount        Float           @default(0.0)
+  totalAmount      Float
+  validUntil       DateTime
+  terms            String
+  status           QuoteStatus     @default(PENDING)
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  @@index([requirementId])
+  @@index([sellerBusinessId])
+  @@map("quotations")
+}
+
+model Conversation {
+  id        String   @id @default(uuid())
+  enquiryId String?  @unique
+  enquiry   Enquiry? @relation(fields: [enquiryId], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  messages Message[]
+
+  @@map("conversations")
+}
+
+model Message {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String
+  sender         User         @relation("SentMessages", fields: [senderId], references: [id], onDelete: Cascade)
+  content        String
+  attachments    String[]     @default([])
+  isRead         Boolean      @default(false)
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId])
+  @@map("messages")
+}
+
+model Subscription {
+  id         String           @id @default(uuid())
+  businessId String
+  business   BusinessProfile  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  tier       SubscriptionTier @default(FREE)
+  startDate  DateTime         @default(now())
+  endDate    DateTime?
+  isActive   Boolean          @default(true)
+  paymentRef String?
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  @@index([businessId])
+  @@map("subscriptions")
+}
+
+model VerificationDoc {
+  id         String             @id @default(uuid())
+  businessId String
+  business   BusinessProfile    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  docType    String // GST, PAN, UDYAM, SHOP_ESTABLISHMENT
+  fileUrl    String
+  status     VerificationStatus @default(PENDING)
+  notes      String?
+  reviewedBy String?
+  reviewedAt DateTime?
+  createdAt  DateTime           @default(now())
+
+  @@index([businessId])
+  @@map("verification_docs")
+}
+
+model Review {
+  id         String   @id @default(uuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessId String
+  rating     Int // 1 to 5
+  comment    String
+  isVerified Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  @@index([businessId])
+  @@map("reviews")
+}
+
+model SavedListing {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  listingId String
+  listing   Listing  @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, listingId])
+  @@map("saved_listings")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action     String // e.g., "LISTING_APPROVE", "SELLER_VERIFY", "USER_SUSPEND"
+  entityType String // e.g., "Listing", "BusinessProfile", "User"
+  entityId   String
+  metadata   Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  @@index([action, entityType])
+  @@map("audit_logs")
+}
