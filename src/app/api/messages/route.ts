@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { IN_MEMORY_MESSAGES, IN_MEMORY_CONVERSATIONS, MessageItem, ConversationThreadItem } from "@/data/rfq/store";
-import { verifySessionToken } from "@/lib/auth/session";
+import { publishMessageEvent } from "@/modules/messaging/events";
+import { notifyNewMessage } from "@/modules/messaging/notifications";
+import { resolveDemoSession } from "@/lib/auth/demo-session";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -55,8 +57,11 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const token = request.cookies.get("mo_session")?.value;
-    const user = token ? verifySessionToken(token) : null;
+    // [Phase 5] Demo-aware identity resolution: a real `mo_session` cookie
+    // wins; in dev-preview (in-memory adapter active) a cookie-less visitor
+    // acts as the demo buyer so chat + notification mailboxes stay consistent
+    // across the messaging domain.
+    const { user } = resolveDemoSession(request);
 
     const body = await request.json();
     const { content, partner, item } = body;
@@ -114,6 +119,20 @@ export async function POST(request: NextRequest) {
       thread.lastMsg = content.trim();
       thread.time = "Just now";
     }
+
+    // [A6 / Phase 5] Realtime fan-out + partner notification trigger.
+    publishMessageEvent({
+      type: "message.created",
+      conversationId,
+      partner: thread?.partner || partner || "",
+      item: thread?.item || item || "Direct Inquiry",
+      message: newMessage,
+    });
+    notifyNewMessage(newMessage, {
+      conversationId,
+      partner: thread?.partner || partner || "",
+      viewerId: user?.id,
+    });
 
     return NextResponse.json({
       success: true,

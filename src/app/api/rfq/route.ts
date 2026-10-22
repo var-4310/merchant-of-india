@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { IN_MEMORY_RFQS, BuyRequirementItem } from "@/data/rfq/store";
 import { verifySessionToken } from "@/lib/auth/session";
+import { notifyRfqMatch } from "@/modules/messaging/notifications";
 
 export async function GET() {
   return NextResponse.json({
@@ -56,6 +57,11 @@ export async function POST(request: NextRequest) {
     };
 
     IN_MEMORY_RFQS.unshift(newRfq);
+
+    // [A6 / Phase 5] Fan out notifications to category-matched seller
+    // businesses — "New buy requirement matches your catalog" (in-app +
+    // provider-adapter SMS channel; duplicates suppressed by dedupe key).
+    notifyRfqMatch(newRfq);
 
     return NextResponse.json({
       success: true,

@@ -11,6 +11,7 @@ import {
 import { PREVIEW_SUPPLIERS } from "@/data/previewCatalog";
 import type { SessionUser } from "@/lib/auth/session";
 import { maskSellerContact, resolveDemoSession } from "@/lib/auth/demo-session";
+import { notifyQuotationDecision, notifyQuotationReceived } from "@/modules/messaging/notifications";
 
 type QuotationPayload = QuotationItem & { contactShielded: boolean };
 
@@ -177,6 +178,9 @@ export async function POST(request: NextRequest) {
     rfq.quotesCount += 1;
     if (rfq.status === "OPEN") rfq.status = "QUOTED";
 
+    // [A6 / Phase 5] Notify the RFQ owner buyer that a new quotation arrived.
+    notifyQuotationReceived(newQuote, rfq);
+
     return NextResponse.json({
       success: true,
       data: newQuote,
@@ -269,6 +273,9 @@ export async function PATCH(request: NextRequest) {
         { status: 409 }
       );
     }
+
+    // [A6 / Phase 5] Notify the seller business about the award / rejection.
+    notifyQuotationDecision(result.quotation, result.rfq);
 
     return NextResponse.json({
       success: true,

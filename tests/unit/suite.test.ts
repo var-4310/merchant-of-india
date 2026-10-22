@@ -7,6 +7,7 @@ import {
   maskSellerContact,
   resolveDemoSession,
 } from "../../src/lib/auth/demo-session";
+import type { MessageStreamEvent } from "../../src/modules/messaging/events";
 import { runWordPressMigration } from "../../src/modules/migration/importer";
 import {
   IN_MEMORY_QUOTATIONS,
@@ -557,6 +558,427 @@ async function runTestSuite() {
   assert.ok(ADMIN_AUDIT_LOGS.length >= 4, "Admin audit trail logs must exist");
   const verifiedApp = ADMIN_VERIFICATIONS.find((a) => a.status === "VERIFIED");
   assert.ok(verifiedApp, "At least one verified application should exist in seed");
+
+  // ============ Phase 5 / Agent A6: Real-Time Messaging & Notification Triggers ============
+  console.log("[TEST 10/10] Testing Phase 5 Notification Triggers, Delivery Log, Preferences & SSE Contract...");
+
+  // Fresh import surface for the A6 engine + its REST/HTTP contracts.
+  const notificationsModule = await import("../../src/modules/messaging/notifications");
+  const notificationsRoute = await import("../../src/app/api/notifications/route");
+  const rfqRoute = await import("../../src/app/api/rfq/route");
+  const messagesRoute = await import("../../src/app/api/messages/route");
+  const eventsModule = await import("../../src/modules/messaging/events");
+  const smsModule = await import("../../src/lib/sms");
+
+  const notificationSeedsSnapshot = structuredClone(notificationsModule.IN_MEMORY_NOTIFICATIONS);
+  const storeMutationSnapshot = snapshotStores();
+
+  try {
+    notificationsModule.IN_MEMORY_NOTIFICATIONS.length = 0;
+    smsModule.clearSmsDispatchLog();
+
+    function jsonRequest(url: string, method: string, body?: unknown, cookie?: string) {
+      return new NextRequest(url, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          ...(cookie ? { cookie } : {}),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    }
+
+    // --- 10a. RFQ created → category-matched seller businesses notified ---
+    const rfqPost = await rfqRoute.POST(
+      jsonRequest(
+        "http://localhost:3000/api/rfq",
+        "POST",
+        {
+          title: "A6 probe — need box shipper compressors",
+          categorySlug: "industrial-machinery-tools",
+          categoryName: "Industrial Machinery & Tools",
+          description: "Notification fan-out probe from the QA suite.",
+          quantity: 40,
+          unit: "units",
+          deliveryPincode: "560001",
+          deliveryCity: "Bengaluru",
+          deliveryState: "Karnataka",
+        },
+        ownerCookie()
+      )
+    );
+    assert.strictEqual(rfqPost.status, 200, "RFQ POST must succeed");
+    const rfqData = await rfqPost.json();
+    const rfqId: string = rfqData.data.id;
+
+    const rfqMatches = notificationsModule.IN_MEMORY_NOTIFICATIONS.filter(
+      (n) => n.eventType === "RFQ_MATCH" && n.meta.rfqId === rfqId
+    );
+    assert.strictEqual(rfqMatches.length, 2, "Both category-matched seller businesses must be notified");
+    assert.deepStrictEqual(
+      rfqMatches.map((n) => n.recipientId).sort(),
+      ["biz-bharat-fasteners", "biz-deccan-paper"],
+      "Category match must resolve to the seller businesses whose listings cover the RFQ category"
+    );
+    for (const match of rfqMatches) {
+      assert.strictEqual(match.recipientKind, "BUSINESS");
+      assert.strictEqual(match.title, "New buy requirement matches your catalog", "RFQ trigger copy must match");
+      assert.strictEqual(match.read, false, "Fresh notifications start unread");
+      assert.ok(match.dedupeKey === `rfq-match:${rfqId}:${match.recipientId}`, "Dedupe key is stable per business");
+      assert.ok(match.channels.includes("IN_APP"), "In-app channel always recorded");
+      assert.ok(match.delivery.some((d) => d.channel === "IN_APP" && d.status === "recorded"));
+    }
+
+    // --- 10b. Duplicate event → exactly one notification (idempotency) ---
+    const beforeDuplicate = notificationsModule.IN_MEMORY_NOTIFICATIONS.length;
+    const duplicateRfqCall = notificationsModule.enqueueNotification({
+      dedupeKey: `rfq-match:${rfqId}:biz-bharat-fasteners`,
+      eventType: "RFQ_MATCH",
+      recipientId: "biz-bharat-fasteners",
+      recipientKind: "BUSINESS",
+      title: "New buy requirement matches your catalog",
+      body: "Duplicate replay probe",
+    });
+    assert.strictEqual(
+      notificationsModule.IN_MEMORY_NOTIFICATIONS.length,
+      beforeDuplicate,
+      "A duplicate event must not create a second notification row"
+    );
+    assert.strictEqual(
+      duplicateRfqCall.dedupeKey,
+      `rfq-match:${rfqId}:biz-bharat-fasteners`,
+      "Duplicate call returns the already-stored record"
+    );
+
+    // --- 10c. Quotation submitted → RFQ owner (buyer) notified ---
+    const quotePost = await POST(
+      jsonRequest(
+        "http://localhost:3000/api/quotations",
+        "POST",
+        {
+          requirementId: "rfq-101",
+          sellerBusinessName: "A6 Probe Supply Co.",
+          quoteAmount: 50000,
+          gstRate: 12,
+          terms: "A6 quote probe terms",
+        },
+        ownerCookie()
+      )
+    );
+    assert.strictEqual(quotePost.status, 200, "Quotation POST must succeed");
+    const quoteData = await quotePost.json();
+    const quoteId: string = quoteData.data.id;
+
+    const received = notificationsModule.IN_MEMORY_NOTIFICATIONS.find(
+      (n) => n.dedupeKey === `quotation-received:${quoteId}`
+    );
+    assert.ok(received, "Quote submission must enqueue a buyer alert");
+    assert.strictEqual(received.recipientId, "usr_buyer_delhi", "The RFQ owner buyer is the recipient");
+    assert.strictEqual(received.eventType, "QUOTATION_RECEIVED");
+    assert.strictEqual(received.title, "New quotation received");
+    assert.ok(received.body.includes("A6 Probe Supply Co."), "Buyer alert must name the bidding supplier");
+    assert.ok(received.body.includes("₹56,000"), "Buyer alert carries the GST-inclusive invoice total");
+
+    // --- 10d. Quotation decisions → seller business notified (reject + accept) ---
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const secondQuote = await POST(
+      jsonRequest(
+        "http://localhost:3000/api/quotations",
+        "POST",
+        {
+          requirementId: "rfq-101",
+          sellerBusinessName: "A6 Probe Rejectee Ltd.",
+          quoteAmount: 41000,
+          gstRate: 18,
+          terms: "A6 rejection probe terms",
+        },
+        ownerCookie()
+      )
+    );
+    assert.strictEqual(secondQuote.status, 200);
+    const rejectedQuoteId: string = (await secondQuote.json()).data.id;
+
+    const rejectCall = await PATCH(
+      patchRequest({ quotationId: rejectedQuoteId, status: "REJECTED" }, ownerCookie())
+    );
+    assert.strictEqual(rejectCall.status, 200, "Owner reject must succeed for the decision trigger test");
+    const rejectedDecision = notificationsModule.IN_MEMORY_NOTIFICATIONS.find(
+      (n) => n.dedupeKey === `quotation-decision:${rejectedQuoteId}:rejected`
+    );
+    assert.ok(rejectedDecision, "REJECTED decision must notify the losing seller business");
+    assert.strictEqual(rejectedDecision.title, "Quotation decision update");
+
+    const acceptCall = await PATCH(
+      patchRequest({ quotationId: "quo-201", status: "ACCEPTED" }, ownerCookie())
+    );
+    assert.strictEqual(acceptCall.status, 200, "Owner accept must succeed for the decision trigger test");
+    const acceptedDecision = notificationsModule.IN_MEMORY_NOTIFICATIONS.find(
+      (n) => n.dedupeKey === "quotation-decision:quo-201:accepted"
+    );
+    assert.ok(acceptedDecision, "ACCEPTED decision must notify the winning seller business");
+    assert.strictEqual(acceptedDecision.recipientId, "biz-bharat-fasteners");
+    assert.strictEqual(acceptedDecision.recipientKind, "BUSINESS");
+    assert.strictEqual(acceptedDecision.title, "Your quotation was accepted");
+    assert.ok(
+      acceptedDecision.channels.includes("SMS") || acceptedDecision.channels.includes("IN_APP"),
+      "Decision notifications carry at least the in-app channel"
+    );
+
+    // Awarding twice with the same dedupe key (route retried) must not double-up.
+    const duplicateRouteDecision = notificationsModule.notifyQuotationDecision(
+      IN_MEMORY_QUOTATIONS.find((q) => q.id === "quo-201")!,
+      IN_MEMORY_RFQS.find((r) => r.id === "rfq-101")
+    );
+    assert.strictEqual(duplicateRouteDecision.dedupeKey, "quotation-decision:quo-201:accepted");
+    assert.strictEqual(
+      notificationsModule.IN_MEMORY_NOTIFICATIONS.filter((n) => n.dedupeKey === "quotation-decision:quo-201:accepted").length,
+      1,
+      "Route retries of the same decision must not duplicate the seller notification"
+    );
+
+    // --- 10e. Direct message → partner notified in BOTH directions ---
+    const buyerMessagePost = await messagesRoute.POST(
+      jsonRequest(
+        "http://localhost:3000/api/messages",
+        "POST",
+        { conversationId: "th-1", content: "A6 QA probe — partner trigger test" },
+        ownerCookie()
+      )
+    );
+    assert.strictEqual(buyerMessagePost.status, 200, "Message POST must succeed");
+    const buyerMessageJson = await buyerMessagePost.json();
+    const buyerMessageId: string = buyerMessageJson.data.id;
+    const partnerAlert = notificationsModule.IN_MEMORY_NOTIFICATIONS.find(
+      (n) => n.dedupeKey === `message:${buyerMessageId}:partner:acme textiles pvt. ltd.`
+    );
+    assert.ok(partnerAlert, "Buyer-sent direct message must notify the supplier partner");
+    assert.strictEqual(partnerAlert.recipientId, "partner:acme textiles pvt. ltd.");
+    assert.strictEqual(partnerAlert.recipientKind, "PARTNER");
+    assert.strictEqual(
+      partnerAlert.title,
+      `New message from ${buyerMessageJson.data.senderName}`,
+      "Partner alert must name the posting buyer"
+    );
+    assert.ok(partnerAlert.body.includes("A6 QA probe"));
+
+    // Supplier reply direction → buyer mailbox (conversation-linked recipient).
+    const supplierReply = notificationsModule.notifyNewMessage(
+      {
+        id: "msg-a6-supplier-reply",
+        conversationId: "th-1",
+        senderId: "supplier-acme",
+        senderName: "Acme Textiles Pvt. Ltd.",
+        content: "Confirming dispatch within 5 working days.",
+        createdAt: new Date().toISOString(),
+      },
+      { conversationId: "th-1", partner: "Acme Textiles Pvt. Ltd." }
+    );
+    assert.strictEqual(supplierReply.recipientId, "usr_buyer_delhi", "Supplier replies notify the buyer side");
+    assert.strictEqual(supplierReply.eventType, "MESSAGE_NEW");
+    assert.strictEqual(supplierReply.read, false);
+
+    // --- 10f. GET /api/notifications returns the person's feed + unread count;
+    //         PATCH marks read and the unread count drops to zero. ---
+    const feedBeforeRead = await notificationsRoute.GET(
+      jsonRequest("http://localhost:3000/api/notifications", "GET", undefined, ownerCookie())
+    );
+    const feedBeforeJson = await feedBeforeRead.json();
+    assert.strictEqual(feedBeforeJson.success, true);
+    const expectedUnread = feedBeforeJson.data.unread;
+    assert.ok(expectedUnread >= 2, "Unread count must include the triggers enqueued above");
+    assert.ok(
+      feedBeforeJson.data.notifications.some((n: { id: string }) => n.id === supplierReply.id),
+      "The feed lists the current person's notifications"
+    );
+    assert.ok(
+      feedBeforeJson.data.notifications.every(
+        (n: { recipientId: string }) => n.recipientId === "usr_buyer_delhi"
+      ),
+      "Feed must be scoped to the resolved session person only"
+    );
+
+    const markRead = await notificationsRoute.PATCH(
+      jsonRequest("http://localhost:3000/api/notifications", "PATCH", {}, ownerCookie())
+    );
+    const markReadJson = await markRead.json();
+    assert.strictEqual(markReadJson.success, true);
+    assert.strictEqual(markReadJson.data.unread, 0, "Mark-all-read must zero the unread count");
+    assert.ok(markReadJson.data.marked >= expectedUnread, "Mark-at-least-all-unread messages");
+    assert.strictEqual(
+      notificationsModule.getUnreadCount("usr_buyer_delhi"),
+      0,
+      "Store-level unread must drop to zero after marking"
+    );
+
+    // --- 10f-bis. Seller sessions read their business mailbox too (RFQ match
+    //              + quote decision notifications target biz-* recipients). ---
+    const sellerBusinessFeed = await notificationsRoute.GET(
+      jsonRequest(
+        "http://localhost:3000/api/notifications",
+        "GET",
+        undefined,
+        `mo_session=${createSessionToken({
+          id: "usr_seller_bharat",
+          phoneNumber: "+919814012345",
+          fullName: "Bharat Fasteners Seller",
+          role: "SELLER",
+          businessId: "biz-bharat-fasteners",
+        })}`
+      )
+    );
+    const sellerFeedJson = await sellerBusinessFeed.json();
+    assert.ok(
+      sellerFeedJson.data.notifications.some(
+        (n: { recipientId: string; eventType: string }) =>
+          n.recipientId === "biz-bharat-fasteners" && n.eventType === "RFQ_MATCH"
+      ),
+      "Seller sessions must surface notifications addressed to their business mailbox"
+    );
+    assert.ok(sellerFeedJson.data.unread >= 1, "Business-matched alerts count toward the seller's unread badge");
+
+    // --- 10g. Preferences/opt-outs + administrator channel gates ---
+    notificationsModule.setChannelEnabled("SMS", true);
+    notificationsModule.setRecipientPreference("usr_pref_probe", "SMS", false);
+    const optedOut = notificationsModule.enqueueNotification({
+      dedupeKey: "pref-probe:1",
+      eventType: "RFQ_MATCH",
+      recipientId: "usr_pref_probe",
+      recipientKind: "USER",
+      title: "Probe",
+      body: "Opt-out probe",
+      channels: ["IN_APP", "SMS"],
+    });
+    assert.deepStrictEqual(
+      optedOut.channels,
+      ["IN_APP"],
+      "Recipient SMS opt-out must suppress the external channel"
+    );
+
+    notificationsModule.setChannelEnabled("SMS", false);
+    const gated = notificationsModule.enqueueNotification({
+      dedupeKey: "pref-probe:2",
+      eventType: "RFQ_MATCH",
+      recipientId: "usr_pref_probe2",
+      recipientKind: "USER",
+      title: "Probe",
+      body: "Admin gate probe",
+      channels: ["IN_APP", "SMS"],
+    });
+    assert.deepStrictEqual(
+      gated.channels,
+      ["IN_APP"],
+      "Administrator global channel gate must suppress SMS for everyone"
+    );
+    notificationsModule.setChannelEnabled("SMS", true);
+
+    // --- 10h. SMS adapter: mock/test adapter in dev, refused in production ---
+    smsModule.clearSmsDispatchLog();
+    const smsProbe = await smsModule.dispatchSms({
+      to: "+919811122233",
+      body: "A6 adapter probe",
+      reference: "unit:probe:1",
+      meta: { eventType: "RFQ_MATCH" },
+    });
+    assert.strictEqual(smsProbe.ok, true);
+    assert.strictEqual(smsProbe.mode, "mock", "Development must always run the mock/test adapter");
+    assert.strictEqual(smsProbe.queued, true);
+    const logAfterProbe = smsModule.getSmsDispatchLog();
+    assert.strictEqual(logAfterProbe.length, 1);
+    assert.strictEqual(logAfterProbe[0].payload.body, "A6 adapter probe");
+    assert.strictEqual(logAfterProbe[0].payload.reference, "unit:probe:1");
+    assert.ok(logAfterProbe[0].payload.meta && logAfterProbe[0].payload.meta.eventType === "RFQ_MATCH");
+
+    const previousSmsProvider = process.env.SMS_PROVIDER;
+    const nodeEnvBeforeSmsProbe = process.env.NODE_ENV;
+    try {
+      RUNTIME_ENV.NODE_ENV = "production";
+      RUNTIME_ENV.SMS_PROVIDER = "fast2sms"; // gateway name reserved for Phase 2
+      const refusedProbe = await smsModule.dispatchSms({ to: "+919811122233", body: "paid probe" });
+      assert.strictEqual(refusedProbe.ok, false, "Unimplemented gateway in production must NOT fake a send");
+      assert.strictEqual(refusedProbe.mode, "refused");
+      assert.strictEqual(refusedProbe.queued, false);
+      assert.ok(
+        smsModule.getSmsDispatchLog()[smsModule.getSmsDispatchLog().length - 1].result.mode === "refused",
+        "Refused sends are logged for monitoring"
+      );
+    } finally {
+      restoreNodeEnv(nodeEnvBeforeSmsProbe);
+      if (previousSmsProvider === undefined) {
+        delete RUNTIME_ENV.SMS_PROVIDER;
+      } else {
+        RUNTIME_ENV.SMS_PROVIDER = previousSmsProvider;
+      }
+    }
+    assert.strictEqual(smsModule.resolveSmsAdapter("mock").mode, "mock", "Explicit mock stays mock in any environment");
+
+    // --- 10i. Message event bus contract (SSE transport substrate) ---
+    const listenerBase = eventsModule.messageBusListenerCount();
+    const busSeen: MessageStreamEvent[] = [];
+    const unsubscribe = eventsModule.subscribeToMessageEvents((event) => {
+      busSeen.push(event);
+    });
+    assert.strictEqual(eventsModule.messageBusListenerCount(), listenerBase + 1);
+    const delivered = eventsModule.publishMessageEvent({
+      type: "message.created",
+      conversationId: "th-bus-probe",
+      partner: "Bus Probe Supplier",
+      item: "Bus Probe",
+      message: {
+        id: "msg-bus-probe",
+        conversationId: "th-bus-probe",
+        senderId: "usr_buyer_delhi",
+        senderName: "Rajiv Sharma",
+        content: "Bus probe",
+        createdAt: new Date().toISOString(),
+      },
+    });
+    assert.strictEqual(delivered, listenerBase + 1, "Publish reports deliveries to every subscriber");
+    assert.strictEqual(busSeen.length, 1);
+    assert.strictEqual(busSeen[0].conversationId, "th-bus-probe");
+    unsubscribe();
+    assert.strictEqual(eventsModule.messageBusListenerCount(), listenerBase, "Unsubscribe must detach the listener");
+
+    // --- 10j. SSE route contract: text/event-stream, handshake, clean abort ---
+    const sseRouteModule = await import("../../src/app/api/messages/stream/route");
+    assert.strictEqual(
+      (sseRouteModule as { dynamic?: string }).dynamic,
+      undefined,
+      "Segment config must stay absent: Next 16 cacheComponents forbids export const dynamic = 'force-dynamic'"
+    );
+    const sseAbort = new AbortController();
+    const sseRes = await sseRouteModule.GET(
+      new NextRequest("http://localhost:3000/api/messages/stream", {
+        headers: { accept: "text/event-stream" },
+        signal: sseAbort.signal,
+      })
+    );
+    assert.strictEqual(sseRes.status, 200, "SSE handshake must respond 200");
+    assert.ok(
+      (sseRes.headers.get("content-type") || "").includes("text/event-stream"),
+      "SSE must advertise the event-stream media type"
+    );
+    assert.strictEqual(sseRes.headers.get("x-accel-buffering"), "no", "Proxy buffering must be disabled");
+    const sseReader = (sseRes.body as ReadableStream<Uint8Array>).getReader();
+    const decoder = new TextDecoder();
+    let handshake = "";
+    for (let i = 0; i < 6 && !handshake.includes("event: ready"); i += 1) {
+      const chunk = await sseReader.read();
+      if (chunk.value) handshake += decoder.decode(chunk.value);
+    }
+    assert.ok(handshake.includes("retry:"), "SSE retry hint must be streamed");
+    assert.ok(handshake.includes("event: ready"), "SSE transport must send the connected handshake event");
+    sseAbort.abort();
+    await sseReader.cancel().catch(() => undefined);
+    assert.strictEqual(
+      eventsModule.messageBusListenerCount(),
+      listenerBase,
+      "Aborting the SSE connection must release its bus subscription"
+    );
+  } finally {
+    restoreStores(storeMutationSnapshot);
+    notificationsModule.IN_MEMORY_NOTIFICATIONS.length = 0;
+    notificationsModule.IN_MEMORY_NOTIFICATIONS.push(...notificationSeedsSnapshot);
+  }
 
   console.log("=== ALL QA & SECURITY TESTS PASSED SUCCESSFULLY! ===");
 }

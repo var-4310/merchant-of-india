@@ -6,6 +6,31 @@ import { SvgIcon } from "@/components/preview/SvgIcon";
 import { BuyerSideNav } from "@/components/preview/BuyerSideNav";
 import type { BuyRequirementItem, QuotationItem } from "@/data/rfq/store";
 
+/** Notification feed row shape (src/modules/messaging/notifications.ts). */
+interface ConsumerNotification {
+  id: string;
+  eventType: string;
+  title: string;
+  body: string;
+  read: boolean;
+  createdAt: string;
+}
+
+function relativeTime(iso: string): string {
+  try {
+    const deltaMs = Date.now() - new Date(iso).getTime();
+    if (!Number.isFinite(deltaMs) || deltaMs < 0) return "Just now";
+    const mins = Math.floor(deltaMs / 60000);
+    if (mins < 1) return "Just now";
+    if (mins < 60) return `${mins} min ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours} hr ago`;
+    return new Date(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+  } catch {
+    return "Just now";
+  }
+}
+
 function formatINR(value: number): string {
   return "₹" + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(value);
 }
@@ -16,27 +41,64 @@ const QUOTE_STATUS_BADGES: Record<string, { cls: string; label: string }> = {
   REJECTED: { cls: "danger", label: "Rejected" },
 };
 
+/** Notification event type → preview icon + colortone. */
+const ALERT_ICON: Record<string, { icon: string }> = {
+  QUOTATION_RECEIVED: { icon: "layers" },
+  QUOTATION_DECISION: { icon: "shield" },
+  RFQ_MATCH: { icon: "file" },
+  MESSAGE_NEW: { icon: "message" },
+};
+
 export default function BuyerDashboardPage() {
   const [activeTab, setActiveTab] = useState("Overview");
   const [rfqs, setRfqs] = useState<BuyRequirementItem[]>([]);
   const [quotes, setQuotes] = useState<QuotationItem[]>([]);
+  const [notifications, setNotifications] = useState<ConsumerNotification[]>([]);
+  const [unread, setUnread] = useState(0);
+  const [marking, setMarking] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     Promise.all([
       fetch("/api/rfq").then((r) => r.json()),
       fetch("/api/quotations").then((r) => r.json()),
+      fetch("/api/notifications").then((r) => r.json()).catch(() => null),
     ])
-      .then(([rfqRes, quoteRes]) => {
+      .then(([rfqRes, quoteRes, notifRes]) => {
         if (cancelled) return;
         if (rfqRes?.success) setRfqs(rfqRes.data);
         if (quoteRes?.success) setQuotes(quoteRes.data);
+        if (notifRes?.success && notifRes.data) {
+          setNotifications(notifRes.data.notifications || []);
+          setUnread(notifRes.data.unread || 0);
+        }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
   }, []);
+
+  async function markAllRead() {
+    if (marking || unread === 0) return;
+    setMarking(true);
+    try {
+      const res = await fetch("/api/notifications", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json();
+      if (json?.success) {
+        setUnread(json.data.unread ?? 0);
+        setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+      }
+    } catch {
+      // Silent: alerts chip is non-critical UI.
+    } finally {
+      setMarking(false);
+    }
+  }
 
   const pendingQuotesCount = useMemo(
     () => quotes.filter((q) => q.status === "PENDING").length,
@@ -55,6 +117,8 @@ export default function BuyerDashboardPage() {
       .map((q) => ({ quote: q, rfq: rfqs.find((r) => r.id === q.requirementId) }));
   }, [quotes, rfqs]);
 
+  const activityFeed = useMemo(() => notifications.slice(0, 4), [notifications]);
+
   return (
     <div className="dash">
       {/* Sidebar */}
@@ -64,13 +128,19 @@ export default function BuyerDashboardPage() {
       <main className="dash-main">
         <div className="dash-title">
           <div>
-            <h1>Buyer Dashboard</h1>
+            <h1>
+              Buyer Dashboard
+              {unread > 0 ? (
+                <span className="badge warning" style={{ fontSize: 11, marginLeft: 10, verticalAlign: "middle" }}>
+                  {unread} unread alert{unread === 1 ? "" : "s"}
+                </span>
+              ) : null}
+            </h1>
             <p>Track your active buying requirements, quotes received, and supplier negotiations.</p>
           </div>
-          <Link href="/post">
-            <button className="btn primary sm">
-              <SvgIcon name="plus" size="sm" /> Post New RFQ
-            </button>
+          <Link href="/messages" className="btn outline sm" aria-label="Open conversations and alerts">
+            <SvgIcon name="bell" size="sm" />{" "}
+            {unread > 0 ? `Alerts (${unread})` : "Alerts"}
           </Link>
         </div>
 
@@ -185,26 +255,78 @@ export default function BuyerDashboardPage() {
 
           <section className="panel">
             <div className="panel-head">
-              <h3>Live Activity</h3>
+              <h3>
+                Live Activity
+                {unread > 0 ? (
+                  <span className="badge warning" style={{ marginLeft: 8, fontSize: 10 }}>
+                    {unread} new
+                  </span>
+                ) : null}
+              </h3>
+              {unread > 0 ? (
+                <button
+                  className="text-link"
+                  style={{ background: "none", border: 0, cursor: "pointer", fontSize: 12 }}
+                  onClick={markAllRead}
+                  disabled={marking}
+                >
+                  {marking ? "Marking…" : "Mark all read"}
+                </button>
+              ) : null}
             </div>
-            <div className="activity-row">
-              <div className="activity-icon">
-                <SvgIcon name="message" size="sm" />
-              </div>
-              <div>
-                <h4>New message from Acme Textiles</h4>
-                <p>We can dispatch 500 pieces by Friday.</p>
-              </div>
-            </div>
-            <div className="activity-row">
-              <div className="activity-icon">
-                <SvgIcon name="layers" size="sm" />
-              </div>
-              <div>
-                <h4>Quotation received</h4>
-                <p>Ludhiana Steel Traders sent a new bid for the SS-304 bolts.</p>
-              </div>
-            </div>
+
+            {activityFeed.length === 0 ? (
+              <>
+                <div className="activity-row">
+                  <div className="activity-icon">
+                    <SvgIcon name="message" size="sm" />
+                  </div>
+                  <div>
+                    <h4>New message from Acme Textiles</h4>
+                    <p>We can dispatch 500 pieces by Friday.</p>
+                  </div>
+                </div>
+                <div className="activity-row">
+                  <div className="activity-icon">
+                    <SvgIcon name="layers" size="sm" />
+                  </div>
+                  <div>
+                    <h4>Quotation received</h4>
+                    <p>Ludhiana Steel Traders sent a new bid for the SS-304 bolts.</p>
+                  </div>
+                </div>
+              </>
+            ) : (
+              activityFeed.map((n) => {
+                const icon = ALERT_ICON[n.eventType]?.icon || "bell";
+                return (
+                  <div key={n.id} className="activity-row" style={{ opacity: n.read ? 0.75 : 1 }}>
+                    <div className="activity-icon" style={{ position: "relative" }}>
+                      <SvgIcon name={icon} size="sm" />
+                      {!n.read ? (
+                        <span
+                          aria-hidden
+                          style={{
+                            position: "absolute",
+                            top: 4,
+                            right: 4,
+                            width: 7,
+                            height: 7,
+                            borderRadius: "50%",
+                            background: "var(--orange)",
+                          }}
+                        />
+                      ) : null}
+                    </div>
+                    <div>
+                      <h4>{n.title}</h4>
+                      <p>{n.body}</p>
+                    </div>
+                    <time>{relativeTime(n.createdAt)}</time>
+                  </div>
+                );
+              })
+            )}
           </section>
         </div>
       </main>

@@ -4,6 +4,7 @@ import React, { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { SvgIcon } from "./SvgIcon";
+import { NotificationBadge } from "./NotificationBadge";
 
 function NavRow() {
   const pathname = usePathname();
@@ -176,14 +177,16 @@ export function PreviewHeader() {
               <span className="theme-label">{isDark ? "Light" : "Dark"} mode</span>
             </button>
 
-            {/* Messages Inbox */}
+            {/* Messages Inbox (with unread alerts badge) */}
             <Link
               href="/messages"
               className="icon-btn inbox"
               aria-label="Open messages"
               title="Direct supplier messages"
+              style={{ position: "relative" }}
             >
               <SvgIcon name="message" />
+              <NotificationBadge />
             </Link>
 
             {/* Auth Buttons */}

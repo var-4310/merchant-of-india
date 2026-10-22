@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, Suspense, useTransition } from "react";
+import React, { useState, useEffect, Suspense, useTransition, useCallback, useRef } from "react";
 import { useSearchParams } from "next/navigation";
 import { SvgIcon } from "@/components/preview/SvgIcon";
 
@@ -20,6 +20,23 @@ interface Thread {
   verified?: boolean;
   messages: Message[];
 }
+
+/** Shape of `message` SSE events pushed by GET /api/messages/stream. */
+interface SseMessageEvent {
+  type?: string;
+  conversationId?: string;
+  partner?: string;
+  item?: string;
+  message?: {
+    id?: string;
+    senderId?: string;
+    senderName?: string;
+    content?: string;
+    createdAt?: string;
+  };
+}
+
+type LiveStatus = "connecting" | "live" | "offline";
 
 const DEFAULT_THREADS: Thread[] = [
   {
@@ -84,6 +101,21 @@ function formatTime(isoOrTime?: string): string {
   }
 }
 
+/**
+ * Buyer-side detection for the threaded demo view: trusted guest identities +
+ * the designated demo buyer both represent the visiting buyer side.
+ */
+function isMineMessage(senderId?: string, senderName?: string): boolean {
+  const id = (senderId || "").toLowerCase();
+  const name = (senderName || "").toLowerCase();
+  return (
+    id === "guest-user" ||
+    id === "usr_buyer_delhi" ||
+    id.startsWith("guest-buyer") ||
+    name.includes("buyer")
+  );
+}
+
 function MessagesContent() {
   const searchParams = useSearchParams();
   const withParam = searchParams.get("with") || "";
@@ -93,7 +125,12 @@ function MessagesContent() {
   const [searchFilter, setSearchFilter] = useState<string>("");
   const [inputMsg, setInputMsg] = useState<string>("");
   const [isSending, setIsSending] = useState<boolean>(false);
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>("connecting");
   const [, startTransition] = useTransition();
+
+  // Recently sent texts (conversation-scoped) used to absorb the SSE echo of
+  // our own optimistic send so the same bubble can never appear twice.
+  const recentLocalSendsRef = useRef<{ conversationId: string; text: string; at: number }[]>([]);
 
   // 1. Fetch real threads and messages from /api/messages
   useEffect(() => {
@@ -128,10 +165,9 @@ function MessagesContent() {
           const transformed: Thread[] = (json.data as RawApiThread[]).map((t) => {
             const rawMsgs = Array.isArray(t.messages) ? t.messages : [];
             const msgs: Message[] = rawMsgs.map((m) => {
-              const isMine = m.senderId === "guest-user" || m.senderId === "me" || m.senderName?.toLowerCase().includes("buyer");
               return {
                 id: m.id,
-                sender: isMine ? "me" : "them",
+                sender: isMineMessage(m.senderId, m.senderName) ? "me" : "them",
                 text: m.content || m.text || "",
                 time: formatTime(m.createdAt || m.time),
               };
@@ -180,6 +216,109 @@ function MessagesContent() {
     };
   }, [withParam]);
 
+  // 2. Realtime updates: subscribe to the SSE stream so incoming messages from
+  //    any conversation append without a page refresh. EventSource reconnects
+  //    automatically; on total failure we degrade to the plain-thread view.
+  const applyIncomingEvent = useCallback((raw: string) => {
+    let payload: SseMessageEvent;
+    try {
+      payload = JSON.parse(raw) as SseMessageEvent;
+    } catch {
+      return;
+    }
+    const msg = payload.message;
+    if (!payload.conversationId || !msg || !msg.content) return;
+    const threadId: string = payload.conversationId;
+    const threadPartner: string = payload.partner || "Supplier";
+    const threadItem: string = payload.item || "Direct Inquiry";
+
+    // Drop the echo of our own just-sent optimistic message.
+    const now = Date.now();
+    recentLocalSendsRef.current = recentLocalSendsRef.current.filter((r) => now - r.at < 90_000);
+    if (
+      recentLocalSendsRef.current.some(
+        (r) => r.conversationId === threadId && r.text === msg.content
+      )
+    ) {
+      return;
+    }
+
+    const incoming: Message = {
+      id: msg.id,
+      sender: isMineMessage(msg.senderId, msg.senderName) ? "me" : "them",
+      text: msg.content,
+      time: formatTime(msg.createdAt),
+    };
+
+    setThreads((prevThreads) => {
+      const idx = prevThreads.findIndex((t) => t.id === threadId);
+      if (idx === -1) {
+        // A thread we have never seen (e.g. auto-created in another tab).
+        const newThread: Thread = {
+          id: threadId,
+          partner: threadPartner,
+          item: threadItem,
+          lastMsg: incoming.text,
+          time: incoming.time,
+          verified: true,
+          messages: [incoming],
+        };
+        return [newThread, ...prevThreads];
+      }
+      // Replay/echo guard: the message id already rendered → state stays stable.
+      if (incoming.id && prevThreads[idx].messages.some((m) => m.id === incoming.id)) {
+        return prevThreads;
+      }
+      const next = [...prevThreads];
+      const thread = prevThreads[idx];
+      next[idx] = {
+        ...thread,
+        lastMsg: incoming.text,
+        time: incoming.time,
+        messages: [...thread.messages, incoming],
+      };
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    let es: EventSource | null = null;
+    const deferredTimers: number[] = [];
+    try {
+      es = new EventSource("/api/messages/stream");
+
+      const onReady = () => setLiveStatus("live");
+      const onMessage = (event: MessageEvent<string>) => {
+        applyIncomingEvent(event.data);
+      };
+      const onError = () => {
+        // EventSource retries automatically; surface a graceful offline chip
+        // until the reconnect succeeds.
+        setLiveStatus((prev) => (prev === "live" ? "live" : "offline"));
+      };
+
+      es.addEventListener("ready", onReady);
+      es.addEventListener("message", onMessage as EventListener);
+      es.addEventListener("error", onError);
+
+      return () => {
+        es?.removeEventListener("ready", onReady);
+        es?.removeEventListener("message", onMessage as EventListener);
+        es?.removeEventListener("error", onError);
+        es?.close();
+        es = null;
+      };
+    } catch {
+      // SSE unsupported/stream unreachable — degrade to the fetch-only flow.
+      // Deferred so the effect body itself stays setState-free.
+      deferredTimers.push(window.setTimeout(() => setLiveStatus("offline"), 0));
+      es = null;
+      return () => {
+        deferredTimers.forEach((timer) => window.clearTimeout(timer));
+      };
+    }
+  }, [applyIncomingEvent]);
+
   const currentThread = threads.find((t) => t.id === activeThreadId) || threads[0] || {
     id: "empty",
     partner: "Supplier",
@@ -189,7 +328,7 @@ function MessagesContent() {
     messages: [],
   };
 
-  // 2. Send message via POST /api/messages
+  // 3. Send message via POST /api/messages (optimistic bubble kept)
   async function handleSend(e: React.FormEvent) {
     e.preventDefault();
     const textToSend = inputMsg.trim();
@@ -204,6 +343,13 @@ function MessagesContent() {
       text: textToSend,
       time: "Just now",
     };
+
+    // Remember the send so the SSE echo of this exact message is absorbed.
+    recentLocalSendsRef.current.push({
+      conversationId: currentThread.id,
+      text: textToSend,
+      at: Date.now(),
+    });
 
     // Optimistically update active thread
     setThreads((prevThreads) =>
@@ -258,7 +404,19 @@ function MessagesContent() {
           {/* Conversation List Sidebar */}
           <div className="conversation-sidebar">
             <div className="conversation-top">
-              <h2>Messages</h2>
+              <h2 style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                Messages
+                <span
+                  className={`badge ${liveStatus === "live" ? "verified" : "neutral"}`}
+                  style={{ fontSize: 10 }}
+                >
+                  <span
+                    className="status-dot"
+                    style={{ background: liveStatus === "live" ? undefined : "#8a96a5", margin: 0 }}
+                  />
+                  {liveStatus === "live" ? "Live" : liveStatus === "offline" ? "Offline" : "Connecting"}
+                </span>
+              </h2>
               <input
                 placeholder="Search conversations..."
                 aria-label="Search conversations"
