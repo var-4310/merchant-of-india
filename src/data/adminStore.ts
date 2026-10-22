@@ -10,6 +10,19 @@ export interface AdminVerificationApplication {
   state: string;
   status: "PENDING" | "VERIFIED" | "REJECTED";
   submittedAt: string;
+  verifiedAt?: string;
+  rejectionReason?: string;
+}
+
+export interface AdminAuditLog {
+  id: string;
+  timestamp: string;
+  action: "SELLER_VERIFY_APPROVED" | "SELLER_VERIFY_REJECTED" | "SELLER_APPLICATION_SUBMITTED" | "LISTING_APPROVED" | "SYSTEM_CONFIG";
+  entityType: "BusinessProfile" | "Listing" | "User" | "System";
+  entityId: string;
+  entityName: string;
+  actor: string;
+  details: string;
 }
 
 export const ADMIN_VERIFICATIONS: AdminVerificationApplication[] = [
@@ -25,6 +38,7 @@ export const ADMIN_VERIFICATIONS: AdminVerificationApplication[] = [
     state: "Punjab",
     status: "VERIFIED",
     submittedAt: "2026-10-15T10:00:00Z",
+    verifiedAt: "2026-10-15T11:15:00Z",
   },
   {
     id: "ver-02",
@@ -51,5 +65,48 @@ export const ADMIN_VERIFICATIONS: AdminVerificationApplication[] = [
     state: "Telangana",
     status: "PENDING",
     submittedAt: "2026-10-21T09:30:00Z",
+  },
+];
+
+export const ADMIN_AUDIT_LOGS: AdminAuditLog[] = [
+  {
+    id: "log-101",
+    timestamp: "2026-10-21T09:30:00Z",
+    action: "SELLER_APPLICATION_SUBMITTED",
+    entityType: "BusinessProfile",
+    entityId: "ver-03",
+    entityName: "Deccan Paper Crafts",
+    actor: "Self-Registered (K. Venkat Rao)",
+    details: "New seller onboarding application submitted with GSTIN 36AABCD4567C1Z8.",
+  },
+  {
+    id: "log-102",
+    timestamp: "2026-10-20T14:00:00Z",
+    action: "SELLER_APPLICATION_SUBMITTED",
+    entityType: "BusinessProfile",
+    entityId: "ver-02",
+    entityName: "SuryaShakti Green Power Solutions",
+    actor: "Self-Registered (Bhavin Patel)",
+    details: "New seller onboarding application submitted with GSTIN 24AACCS9876B1ZQ.",
+  },
+  {
+    id: "log-103",
+    timestamp: "2026-10-15T11:15:00Z",
+    action: "SELLER_VERIFY_APPROVED",
+    entityType: "BusinessProfile",
+    entityId: "ver-01",
+    entityName: "Bharat Fasteners & Alloys Ltd.",
+    actor: "Admin (admin@merchantofindia.com)",
+    details: "GSTIN 03AABCB1234A1Z5 verified against MCA/GSTN records. Green Verified Badge granted.",
+  },
+  {
+    id: "log-104",
+    timestamp: "2026-10-15T10:00:00Z",
+    action: "SELLER_APPLICATION_SUBMITTED",
+    entityType: "BusinessProfile",
+    entityId: "ver-01",
+    entityName: "Bharat Fasteners & Alloys Ltd.",
+    actor: "Self-Registered (Harpreet Singh)",
+    details: "Initial seller onboarding submitted with PAN AABCB1234A and factory license.",
   },
 ];

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { ADMIN_VERIFICATIONS, AdminVerificationApplication } from "@/data/adminStore";
+import { ADMIN_VERIFICATIONS, AdminVerificationApplication, ADMIN_AUDIT_LOGS, AdminAuditLog } from "@/data/adminStore";
 import { SEED_LISTINGS, UnifiedListing } from "@/data/listings";
 import { PREVIEW_SUPPLIERS, PreviewSupplier } from "@/data/previewCatalog";
 import { verifySessionToken } from "@/lib/auth/session";
@@ -135,6 +135,19 @@ export async function POST(request: NextRequest) {
       submittedAt: new Date().toISOString(),
     };
     ADMIN_VERIFICATIONS.unshift(newVerification);
+
+    // Record submission into Admin Audit Log
+    const onboardingLog: AdminAuditLog = {
+      id: `log-${timestamp.toString().slice(-6)}`,
+      timestamp: new Date().toISOString(),
+      action: "SELLER_APPLICATION_SUBMITTED",
+      entityType: "BusinessProfile",
+      entityId: newVerification.id,
+      entityName: businessName,
+      actor: `${contactPerson} (${phone || sessionUser?.phoneNumber || "Supplier"})`,
+      details: `New seller onboarded with GSTIN ${cleanGstin}. Business profile created in PENDING verification state.`,
+    };
+    ADMIN_AUDIT_LOGS.unshift(onboardingLog);
 
     // 3. Create First Listing if provided
     let createdListing = null;

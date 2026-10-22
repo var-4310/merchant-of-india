@@ -84,6 +84,14 @@ async function runTestSuite() {
   assert.ok(quoteCount >= 1, "Database must contain seeded quotation");
   await prisma.$disconnect();
 
+  // 7. Test A7 Admin Moderation, Verification & Audit Logs
+  console.log("[TEST 8/8] Testing A7 Admin Verification & Audit Logging...");
+  const { ADMIN_VERIFICATIONS, ADMIN_AUDIT_LOGS } = await import("../../src/data/adminStore");
+  assert.ok(ADMIN_VERIFICATIONS.length >= 3, "Admin verification applications must exist");
+  assert.ok(ADMIN_AUDIT_LOGS.length >= 4, "Admin audit trail logs must exist");
+  const verifiedApp = ADMIN_VERIFICATIONS.find((a) => a.status === "VERIFIED");
+  assert.ok(verifiedApp, "At least one verified application should exist in seed");
+
   console.log("=== ALL QA & SECURITY TESTS PASSED SUCCESSFULLY! ===");
 }
 
