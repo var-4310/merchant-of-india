@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "db:local:setup": "tsx scripts/setup-local-db.ts",
+    "db:seed": "tsx prisma/seed.ts",
+    "test": "tsx tests/unit/suite.test.ts"
   },
   "dependencies": {
     "@prisma/client": "6.19.3",
@@ -29,5 +32,8 @@
     "eslint-config-next": "16.4.2",
     "tailwindcss": "^4",
     "typescript": "^5"
+  },
+  "prisma": {
+    "seed": "tsx prisma/seed.ts"
   }
 }

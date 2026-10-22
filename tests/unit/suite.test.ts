@@ -59,7 +59,7 @@ async function runTestSuite() {
   assert.strictEqual(migRes.preservedRedirectsCount, 1, "Should preserve 1 SEO redirect");
 
   // 5. Test RFQ & Quotation Store Data & GST Calculation
-  console.log("[TEST 6/6] Testing A5 RFQ Store, Quotation Submission & GST Math...");
+  console.log("[TEST 6/7] Testing A5 RFQ Store, Quotation Submission & GST Math...");
   assert.ok(IN_MEMORY_RFQS.length >= 1, "Seed RFQs must exist");
   const testRfq = IN_MEMORY_RFQS[0];
   assert.ok(testRfq.id, "RFQ must have an ID");
@@ -70,6 +70,19 @@ async function runTestSuite() {
   const totalAmount = quoteBase + gstAmount;
   assert.strictEqual(gstAmount, 18000, "18% GST on 100,000 must be 18,000");
   assert.strictEqual(totalAmount, 118000, "Total amount with GST must be 118,000");
+
+  // 6. Test A1 Database Layer Integrity & Seeder Counts
+  console.log("[TEST 7/7] Testing A1 Database Layer & Seeder Relational Integrity...");
+  const { prisma } = await import("../../src/lib/db");
+  const userCount = await prisma.user.count();
+  const listingCount = await prisma.listing.count();
+  const rfqCount = await prisma.buyRequirement.count();
+  const quoteCount = await prisma.quotation.count();
+  assert.ok(userCount >= 10, "Database must contain seeded users");
+  assert.ok(listingCount >= 10, "Database must contain seeded listings");
+  assert.ok(rfqCount >= 1, "Database must contain seeded RFQ");
+  assert.ok(quoteCount >= 1, "Database must contain seeded quotation");
+  await prisma.$disconnect();
 
   console.log("=== ALL QA & SECURITY TESTS PASSED SUCCESSFULLY! ===");
 }

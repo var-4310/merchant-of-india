@@ -41,3 +41,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# local sqlite dev database and generated sqlite client
+prisma/*.db
+prisma/*.db-journal
+prisma/schema.sqlite.prisma
+prisma/sqlite-client/
+

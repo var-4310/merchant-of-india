@@ -78,3 +78,45 @@ MechantIndia_Opencode/
 | **Authentication** | Custom / NextAuth / Iron-Session with Phone OTP | Seamless Indian mobile-first onboarding (+ optional email/pass) |
 | **Payments** | Razorpay SDK | Standard payment provider for Indian subscriptions, GST compliance |
 | **Testing** | Vitest / Jest + Playwright | Fast unit tests and comprehensive E2E browser tests |
+
+---
+
+## 4. Database Architecture & Dual Deployment Workflow (A1)
+
+Merchant of India uses **Prisma ORM** with **PostgreSQL** as its canonical production database schema (`prisma/schema.prisma`).
+
+### Dual-Environment Development Model
+
+1. **Production & Cloud Deployments (PostgreSQL):**
+   - Targets remote PostgreSQL instances (Supabase, Neon, AWS RDS, GCP Cloud SQL).
+   - Applied via standard migration scripts located in `prisma/migrations/`.
+   - Execute migrations using:
+     ```bash
+     npx prisma migrate deploy
+     ```
+   - Seed database using:
+     ```bash
+     npx prisma db seed
+     # or
+     npm run db:seed
+     ```
+
+2. **Local Offline Development (Zero-Dependency SQLite Fallback):**
+   - For local development on machines without a running local PostgreSQL daemon or Docker engine.
+   - Run:
+     ```bash
+     npm run db:local:setup
+     ```
+     This auto-transpiles PostgreSQL array/JSON types into SQLite-compatible types, generates a lightweight client at `prisma/sqlite-client`, and creates `prisma/dev.db`.
+   - `src/lib/db.ts` automatically switches between PostgreSQL and the local SQLite database based on environment and connection availability.
+   - `prisma/seed.ts` automatically detects the active database adapter and hydrates all data seamlessly.
+
+### Seeded Relational Entity Model
+- **Users**: Admin master, verified buyer (`usr_buyer_delhi`), verified and pending sellers.
+- **Business Profiles**: Real Indian suppliers (Ludhiana, Ahmedabad, Hyderabad, Tiruppur, Coimbatore, Jaipur, Karnal, Pune) with GSTIN & PAN.
+- **Verification Docs**: Pre-attached GST certificates with verification statuses and reviewer timestamps.
+- **Categories**: 2-level hierarchy with 24 categories & subcategories spanning Industrial Machinery, Electricals, Textiles, Packaging, Agriculture, Chemicals, and Commercial Services.
+- **Listings**: Products and services with MOQ, unit prices, technical specifications, and service areas.
+- **RFQs & Quotes**: Live buy requirements linked to seller quotations calculating 18% GST and total amounts.
+- **Audit Logs**: Compliance logs recording seller onboarding and verification approvals.
+
