@@ -1,26 +1,27 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
+@layer base {
   :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+    /* Brand Colors - Indian Tricolor inspired with modern digital palette */
+    --brand-orange: #f97316;       /* Vibrant Saffron / Deep Orange */
+    --brand-orange-hover: #ea580c;
+    --brand-orange-light: #fff7ed;
+    
+    --brand-green: #15803d;        /* India Green / Emerald */
+    --brand-green-hover: #166534;
+    --brand-green-light: #f0fdf4;
+
+    --brand-navy: #1e3a8a;         /* Deep Chakra Navy */
+    --brand-navy-light: #eff6ff;
+
+    --bg-page: #f8fafc;
+    --card-bg: #ffffff;
+    --border-color: #e2e8f0;
   }
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--bg-page);
+  color: #1e293b;
+  font-feature-settings: "rlig" 1, "calt" 1;
 }

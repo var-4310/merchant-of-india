@@ -25,9 +25,9 @@ A comprehensive reconnaissance of the workspace `/Users/varshithkarri/Downloads/
 | **Orchestration & Governance** | **A0** | 🟢 COMPLETED | Architecture contracts, docs & registry verified. Coordinating active stages. |
 | **Database & System Architecture** | **A1** | 🟢 COMPLETED | Prisma PostgreSQL schema defined, formatted & generated with all core models. |
 | **DevOps, CI/CD, Dev Environment** | **A11** | 🟢 COMPLETED | Next.js 16 + React 19 + TypeScript + Tailwind CSS setup; GitHub CI pipeline in place. |
-| **Design System & UI/UX** | **A2** | 🟡 NEXT UP | Stage 3: Orange/White/Green Indian flag palette, design tokens, primitives. |
-| **Authentication & Access Control** | **A3** | 🟡 NEXT UP | Stage 3: Phone OTP, RBAC (Buyer/Seller/Admin/Staff), session security. |
-| **Listings, Categories & Search** | **A4** | ⚪ NOT STARTED | Planned Stage 4: Products vs Services, Indian states/cities, Full-Text Search. |
+| **Design System & UI/UX** | **A2** | 🟢 COMPLETED | Orange/White/Green palette, Button/Input/Card/Badge primitives, responsive Header & Footer, Homepage hero & categories. |
+| **Authentication & Access Control** | **A3** | 🟢 COMPLETED | Mobile OTP verification system, HMAC-SHA256 session tokens, HTTP-only cookies, `/api/auth/otp/*` endpoints & login UI. |
+| **Listings, Categories & Search** | **A4** | 🟡 NEXT UP | Stage 4: Products vs Services CRUD, Indian states/districts seed data, full-text search API & category views. |
 | **Enquiries, RFQs & Quotations** | **A5** | ⚪ NOT STARTED | Planned Stage 5: Buy leads, requirement posting, quote builder. |
 | **Messaging & Notifications** | **A6** | ⚪ NOT STARTED | Planned Stage 5: Direct buyer-seller chat, SMS/WhatsApp/Email notifications. |
 | **Admin, Verification & Moderation** | **A7** | ⚪ NOT STARTED | Planned Stage 6: Business verification, KYC, audit logs, moderation queue. |
