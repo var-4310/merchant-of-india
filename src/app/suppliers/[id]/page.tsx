@@ -11,6 +11,8 @@ export async function generateStaticParams() {
   }));
 }
 
+export const instant = false;
+
 export default async function SupplierProfilePage({
   params,
 }: {

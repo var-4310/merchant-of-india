@@ -301,6 +301,11 @@ async function runTestSuite() {
 
   // 6c. PATCH /api/quotations — HTTP contract: validation, authorization, idempotency/conflict
   const { GET, POST, PATCH } = await import("../../src/app/api/quotations/route");
+  // Pin the whole quotation-engine battery to the demo adapter: F-fix-9 routes
+  // PATCH demo gating through getActiveDataAdapter(), so ambient env (tsx loads
+  // .env with a live DATABASE_URL on this machine) must not flip semantics.
+  const ambientDataAdapter = RUNTIME_ENV.DATA_ADAPTER;
+  RUNTIME_ENV.DATA_ADAPTER = "local-fallback";
   snap = snapshotStores();
   try {
     // Validation errors -> 400
@@ -312,7 +317,7 @@ async function runTestSuite() {
     assert.strictEqual(badStatus.status, 400, "PATCH with a non-decision status must be 400");
     assert.strictEqual((await badStatus.json()).error.code, "VALIDATION_ERROR");
 
-    // Unknown quotation -> 404
+    // Unknown quotation -> 404 (demo-buyer fallback session passes the auth gate)
     const notFound = await PATCH(patchRequest({ quotationId: "quo-nope", status: "ACCEPTED" }));
     assert.strictEqual(notFound.status, 404, "PATCH on unknown quotation must be 404");
     assert.strictEqual((await notFound.json()).error.code, "NOT_FOUND");
@@ -350,6 +355,20 @@ async function runTestSuite() {
     assert.strictEqual((await actionPatch.json()).data.quotation.status, "REJECTED", "action: reject must persist REJECTED status");
   } finally {
     restoreStores(snap);
+  }
+
+  // 6c2. PATCH under the live-data posture (DATA_ADAPTER=postgres): the cookie-less
+  // demo affordance must deactivate cleanly — unauthorized, no store mutation.
+  snap = snapshotStores();
+  try {
+    RUNTIME_ENV.DATA_ADAPTER = "postgres";
+    const guestPatch = await PATCH(patchRequest({ quotationId: "quo-nope", status: "ACCEPTED" }));
+    assert.strictEqual(guestPatch.status, 401, "Cookie-less PATCH must be 401 once the demo fallback is deactivated");
+    assert.strictEqual((await guestPatch.json()).error.code, "UNAUTHORIZED");
+    assert.strictEqual(IN_MEMORY_QUOTATIONS.find((q) => q.id === "quo-201")!.status, "PENDING", "Live-posture guest PATCH must not mutate anything");
+  } finally {
+    restoreStores(snap);
+    RUNTIME_ENV.DATA_ADAPTER = "local-fallback";
   }
 
   // 6d. GET /api/quotations — list contract & filters survive the new PATCH handler
@@ -536,6 +555,8 @@ async function runTestSuite() {
     assert.strictEqual(demoJson.data.requirement.status, "ACCEPTED");
   } finally {
     restoreStores(snap);
+    if (ambientDataAdapter === undefined) delete RUNTIME_ENV.DATA_ADAPTER;
+    else RUNTIME_ENV.DATA_ADAPTER = ambientDataAdapter;
   }
 
   // 7. Test A1 Database Layer Integrity & Seeder Counts
@@ -566,6 +587,32 @@ async function runTestSuite() {
     "DATA_ADAPTER=local-fallback must force the SQLite/preview adapter"
   );
   delete RUNTIME_ENV.DATA_ADAPTER;
+  // Precedence fix: a configured non-file DATABASE_URL (live PostgreSQL target)
+  // must outrank stale SQLite artifacts left by an earlier `db:local:setup`,
+  // so a machine that later installs a real Postgres daemon is not silently
+  // pinned to the preview adapter.
+  const prevDbUrl = RUNTIME_ENV.DATABASE_URL;
+  const prevUseSqlite = RUNTIME_ENV.USE_SQLITE;
+  RUNTIME_ENV.DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:5432/merchant_india?schema=public";
+  try {
+    assert.strictEqual(
+      dbModule.getActiveDataAdapter(),
+      "postgres",
+      "Configured non-file DATABASE_URL must outrank bundle artifact presence"
+    );
+  } finally {
+    RUNTIME_ENV.DATABASE_URL = prevDbUrl;
+  }
+  RUNTIME_ENV.USE_SQLITE = "true";
+  try {
+    assert.strictEqual(
+      dbModule.getActiveDataAdapter(),
+      "local-fallback",
+      "Explicit USE_SQLITE=true must still win over a configured PostgreSQL URL"
+    );
+  } finally {
+    RUNTIME_ENV.USE_SQLITE = prevUseSqlite;
+  }
   // Default resolution (no override) is a valid adapter mode in any environment.
   assert.ok(
     ["local-fallback", "postgres"].includes(dbModule.getActiveDataAdapter()),

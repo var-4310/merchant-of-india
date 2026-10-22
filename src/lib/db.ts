@@ -29,12 +29,15 @@ export type DataAdapterMode = "local-fallback" | "postgres";
  *   unset and no SQLite fallback bundle present), so demo-only affordances such
  *   as the quotations resolveDemoSession() demo buyer must deactivate cleanly.
  *
- * Resolution order (preexisting contract, kept intact):
+ * Resolution order:
  *   1. DATA_ADAPTER env override ("postgres" | "local-fallback") — explicit
  *      fork/CI/ops lever; also how a prod build can be smoke-tested against
  *      live PostgreSQL without physically relocating the dev bundle.
- *   2. SQLite posture (file: URL, USE_SQLITE=true, or dev bundle present).
- *   3. PostgreSQL.
+ *   2. Explicit SQLite posture (file: URL or USE_SQLITE=true).
+ *   3. A configured non-file DATABASE_URL (a running PostgreSQL target
+ *      outranks stale artifacts left by an earlier `db:local:setup`).
+ *   4. Local SQLite bundle present (zero-dependency fallback machines).
+ *   5. PostgreSQL default.
  * Evaluated per call, so runtime/CI environment changes apply immediately.
  */
 export function getActiveDataAdapter(): DataAdapterMode {
@@ -43,6 +46,7 @@ export function getActiveDataAdapter(): DataAdapterMode {
   const dbUrl = process.env.DATABASE_URL || "";
   const isSqlite = dbUrl.startsWith("file:") || process.env.USE_SQLITE === "true";
   if (isSqlite) return "local-fallback";
+  if (dbUrl.startsWith("postgresql://") || dbUrl.startsWith("postgres://")) return "postgres";
   if (fs.existsSync(sqliteDbPath) && fs.existsSync(sqliteClientDir)) return "local-fallback";
   return "postgres";
 }
@@ -53,11 +57,13 @@ function createPrismaClient(): PrismaClient {
   const forcedSqlite = explicit === "local-fallback";
   const dbUrl = process.env.DATABASE_URL || "";
   const isSqlite = (dbUrl.startsWith("file:") || process.env.USE_SQLITE === "true") || forcedSqlite;
+  const hasLivePostgresUrl = dbUrl.startsWith("postgresql://") || dbUrl.startsWith("postgres://");
 
-  // Local SQLite bundle: used unless explicitly overridden to postgres via
-  // DATA_ADAPTER. When forced postgres on top of a present bundle the bundle
-  // stays untouched on disk (e.g. verification smoke against live data).
-  if (!forcedPostgres && (isSqlite || (fs.existsSync(sqliteDbPath) && fs.existsSync(sqliteClientDir)))) {
+  // Local SQLite bundle: used when a SQLite posture is explicit, or when a
+  // bundle exists and no live PostgreSQL URL is configured. When forced
+  // postgres on top of a present bundle the bundle stays untouched on disk
+  // (e.g. verification smoke against live data).
+  if (!forcedPostgres && !hasLivePostgresUrl && (isSqlite || (fs.existsSync(sqliteDbPath) && fs.existsSync(sqliteClientDir)))) {
     try {
       const sqliteModulePath = path.join(rootDir, "prisma/sqlite-client");
       // Dynamic import wrapper to satisfy eslint rules
