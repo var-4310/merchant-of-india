@@ -1,27 +1,20 @@
 @import "tailwindcss";
+@import "../styles/preview.css";
 
-@layer base {
-  :root {
-    /* Brand Colors - Indian Tricolor inspired with modern digital palette */
-    --brand-orange: #f97316;       /* Vibrant Saffron / Deep Orange */
-    --brand-orange-hover: #ea580c;
-    --brand-orange-light: #fff7ed;
-    
-    --brand-green: #15803d;        /* India Green / Emerald */
-    --brand-green-hover: #166534;
-    --brand-green-light: #f0fdf4;
-
-    --brand-navy: #1e3a8a;         /* Deep Chakra Navy */
-    --brand-navy-light: #eff6ff;
-
-    --bg-page: #f8fafc;
-    --card-bg: #ffffff;
-    --border-color: #e2e8f0;
-  }
+/* Next.js & React compiler layer overrides */
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
 }
 
-body {
-  background-color: var(--bg-page);
-  color: #1e293b;
-  font-feature-settings: "rlig" 1, "calt" 1;
+main {
+  flex: 1;
+}
+
+/* Ensure clean Next.js link wrapping inside preview components */
+a.brand {
+  text-decoration: none;
 }

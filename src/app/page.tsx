@@ -1,228 +1,401 @@
+"use client";
+
+import React, { useState } from "react";
 import Link from "next/link";
-import { Button } from "@/components/ui/Button";
-import { Card } from "@/components/ui/Card";
-import { Badge } from "@/components/ui/Badge";
+import Image from "next/image";
+import { useRouter } from "next/navigation";
+import { SvgIcon } from "@/components/preview/SvgIcon";
+import { ProductCard } from "@/components/preview/ProductCard";
+import { SupplierCard } from "@/components/preview/SupplierCard";
 import {
-  Building2,
-  Wrench,
-  ShieldCheck,
-  FileText,
-  MapPin,
-  TrendingUp,
-} from "lucide-react";
+  PREVIEW_PRODUCTS,
+  PREVIEW_SUPPLIERS,
+  PREVIEW_CATEGORIES,
+} from "@/data/previewCatalog";
+import { getPlaceholderImage } from "@/data/imageAssets";
 
 export default function HomePage() {
-  const categories = [
-    { name: "Industrial Machinery & Tools", count: "1,240+ suppliers", icon: Building2 },
-    { name: "Electrical & Electronics", count: "890+ suppliers", icon: TrendingUp },
-    { name: "Plumbing & Hardware", count: "650+ suppliers", icon: Wrench },
-    { name: "Textiles, Fabrics & Garments", count: "1,800+ suppliers", icon: Building2 },
-    { name: "Packaging Materials & Boxes", count: "420+ suppliers", icon: Building2 },
-    { name: "Commercial Professional Services", count: "980+ verified pros", icon: Wrench },
-  ];
+  const router = useRouter();
+  const [searchQuery, setSearchQuery] = useState("");
+  const [location, setLocation] = useState("All India");
+  const [miniRfqInput, setMiniRfqInput] = useState("");
 
-  const featuredListings = [
-    {
-      id: "prod-1",
-      title: "Stainless Steel SS-304 Heavy Duty Fasteners",
-      businessName: "Bharat Fasteners & Alloys Ltd.",
-      city: "Ludhiana",
-      state: "Punjab",
-      type: "PRODUCT" as const,
-      price: "₹140 / kg",
-      moq: "500 kg MOQ",
-      verified: true,
-    },
-    {
-      id: "serv-2",
-      title: "Commercial Solar Rooftop EPC & Maintenance",
-      businessName: "SuryaShakti Green Power Solutions",
-      city: "Ahmedabad",
-      state: "Gujarat",
-      type: "SERVICE" as const,
-      price: "₹45,000 / kW installed",
-      moq: "Pan-Gujarat Coverage",
-      verified: true,
-    },
-    {
-      id: "prod-3",
-      title: "Corrugated 5-Ply Shipping Packaging Boxes",
-      businessName: "Deccan Paper Crafts",
-      city: "Hyderabad",
-      state: "Telangana",
-      type: "PRODUCT" as const,
-      price: "₹18 / box",
-      moq: "2,000 boxes MOQ",
-      verified: true,
-    },
-  ];
+  const productsOnly = PREVIEW_PRODUCTS.filter((p) => p.kind === "Product").slice(0, 4);
+  const servicesOnly = PREVIEW_PRODUCTS.filter((p) => p.kind === "Service");
+
+  function handleSearch(e: React.FormEvent) {
+    e.preventDefault();
+    const params = new URLSearchParams();
+    if (searchQuery) params.set("q", searchQuery);
+    if (location !== "All India") params.set("state", location);
+    router.push(`/search?${params.toString()}`);
+  }
+
+  function handleMiniRfq(e: React.FormEvent) {
+    e.preventDefault();
+    router.push(`/post?item=${encodeURIComponent(miniRfqInput)}`);
+  }
 
   return (
-    <div className="space-y-16 pb-16">
+    <main className="home-page">
       {/* Hero Section */}
-      <section className="relative overflow-hidden bg-gradient-to-b from-orange-50/70 via-white to-slate-50 border-b border-slate-200 py-16 sm:py-20">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-          <div className="mx-auto max-w-3xl text-center space-y-6">
-            <div className="inline-flex items-center gap-2 rounded-full border border-orange-200 bg-orange-100/60 px-3.5 py-1 text-xs font-semibold text-orange-800">
-              <span className="flex h-2 w-2 rounded-full bg-orange-600"></span>
-              India&apos;s Dedicated B2B &amp; Service Provider Network
+      <section className="hero">
+        <div className="container hero-grid">
+          <div className="hero-content">
+            <div className="hero-pill">
+              <SvgIcon name="sparkles" size="sm" />
+              India&apos;s B2B discovery platform <span className="pill-sep"></span> Built to connect
             </div>
-            <h1 className="text-4xl font-extrabold tracking-tight text-slate-900 sm:text-5xl lg:text-6xl">
-              Source Directly from <span className="text-orange-600">Verified Indian</span> Manufacturers &amp; Pros
+            <h1>
+              Find the right partner.<br />
+              <em>Grow what&apos;s next.</em>
             </h1>
-            <p className="text-base text-slate-600 sm:text-lg">
-              Connect with wholesale manufacturers, distributors, and certified service professionals across
-              all 28 states &amp; 8 UTs. Zero middleman fees, direct negotiation, GST verified.
+            <p className="hero-sub">
+              One place to discover products, explore services, and connect with suppliers across India.
+              No middlemen. Just better business connections.
             </p>
 
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
-              <Link href="/rfq/post">
-                <Button size="lg" variant="primary" className="w-full sm:w-auto shadow-md">
-                  <FileText className="h-4 w-4 mr-2" />
-                  Post a Buy Requirement (RFQ)
-                </Button>
+            <div className="search-title">What are you looking for today?</div>
+            <form className="hero-search" id="heroSearch" onSubmit={handleSearch}>
+              <div className="search-term">
+                <SvgIcon name="search" size="lg" />
+                <input
+                  name="q"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Try 'cotton fabrics' or 'industrial motors'"
+                  aria-label="Search products, services or suppliers"
+                />
+              </div>
+              <select
+                name="loc"
+                value={location}
+                onChange={(e) => setLocation(e.target.value)}
+                aria-label="Search location"
+              >
+                {["All India", "Tamil Nadu", "Andhra Pradesh", "Telangana", "Maharashtra", "Delhi", "Karnataka"].map(
+                  (v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  )
+                )}
+              </select>
+              <button type="submit" className="btn primary">
+                Explore <SvgIcon name="right" size="sm" />
+              </button>
+            </form>
+
+            <div className="popular-keywords">
+              <span>Popular:</span>
+              {[
+                ["Textiles", "Textiles"],
+                ["Machinery", "Machinery"],
+                ["Business services", "Professional Services"],
+              ].map(([label, query]) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => router.push(`/search?q=${encodeURIComponent(query)}`)}
+                >
+                  {label} <SvgIcon name="right" size="sm" />
+                </button>
+              ))}
+            </div>
+
+            <div className="hero-ctas">
+              <Link href="/suppliers">
+                <button className="btn dark">
+                  <SvgIcon name="users" size="sm" /> Find suppliers
+                </button>
               </Link>
-              <Link href="/seller/onboarding">
-                <Button size="lg" variant="outline" className="w-full sm:w-auto">
-                  <Building2 className="h-4 w-4 mr-2" />
-                  List Your Business Free
-                </Button>
+              <Link href="/post">
+                <button className="btn outline">
+                  <SvgIcon name="plus" size="sm" /> Post a requirement
+                </button>
               </Link>
+            </div>
+          </div>
+
+          {/* Hero Right Visual Stack */}
+          <div className="hero-visual">
+            <div className="visual-glow"></div>
+            {/* Float Main Showcase Card */}
+            <div className="float-card float-main">
+              <div className="visual-cover">
+                <Image
+                  src={getPlaceholderImage("textiles")}
+                  alt="Textiles showcase"
+                  width={266}
+                  height={157}
+                  unoptimized
+                />
+              </div>
+              <h4>Premium Cotton Apparel</h4>
+              <p className="price">From ₹110 / piece</p>
+              <span className="badge verified" style={{ marginTop: 6 }}>
+                <SvgIcon name="verified" size="sm" /> Verified Mill
+              </span>
+            </div>
+
+            {/* Float Small Supplier Card */}
+            <div className="float-card float-small">
+              <div className="visual-avatar">
+                <div className="company-avatar" style={{ width: 44, height: 44, fontSize: 16 }}>
+                  AT
+                </div>
+                <div>
+                  <h4 style={{ fontSize: 13 }}>Acme Textiles</h4>
+                  <small style={{ color: "var(--muted)" }}>Tiruppur, TN</small>
+                </div>
+              </div>
+            </div>
+
+            {/* Float Mini Trust Card */}
+            <div className="float-card float-mini">
+              <SvgIcon name="check" size="sm" />
+              <span>Direct Enquiries</span>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Featured Top Categories */}
-      <section className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 space-y-6">
-        <div className="flex items-end justify-between">
-          <div>
-            <h2 className="text-2xl font-bold tracking-tight text-slate-900">Explore Key Industries</h2>
-            <p className="text-sm text-slate-500">Discover verified product suppliers and skilled service specialists</p>
+      {/* Trust Strip */}
+      <div className="trust-strip">
+        <div className="container trust-strip-inner">
+          <strong>BUILT AROUND TRUST</strong>
+          <div className="trust-item">
+            <SvgIcon name="shield" /> Business verification signals
           </div>
-          <Link href="/categories" className="text-xs font-semibold text-orange-600 hover:underline">
-            View All Categories →
-          </Link>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
-          {categories.map((cat, idx) => {
-            const Icon = cat.icon;
-            return (
-              <Card key={idx} hoverEffect className="cursor-pointer group flex items-start gap-4">
-                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-orange-50 text-orange-600 group-hover:bg-orange-600 group-hover:text-white transition-colors">
-                  <Icon className="h-6 w-6" />
-                </div>
-                <div>
-                  <h3 className="font-semibold text-sm text-slate-900 group-hover:text-orange-600 transition-colors">
-                    {cat.name}
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-1">{cat.count}</p>
-                </div>
-              </Card>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Fresh High-Demand Listings */}
-      <section className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 space-y-6">
-        <div className="flex items-end justify-between">
-          <div>
-            <h2 className="text-2xl font-bold tracking-tight text-slate-900">Featured Business Listings</h2>
-            <p className="text-sm text-slate-500">Directly negotiated wholesale goods and certified service contracts</p>
+          <div className="trust-item">
+            <SvgIcon name="message" /> Direct enquiries
+          </div>
+          <div className="trust-item">
+            <SvgIcon name="file" /> Structured quotations
+          </div>
+          <div className="trust-item">
+            <SvgIcon name="globe" /> All-India discovery
           </div>
         </div>
+      </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          {featuredListings.map((item) => (
-            <Card key={item.id} hoverEffect className="flex flex-col justify-between">
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <Badge variant={item.type === "PRODUCT" ? "product" : "service"}>
-                    {item.type}
-                  </Badge>
-                  {item.verified && (
-                    <Badge variant="verified">
-                      <ShieldCheck className="h-3 w-3 mr-1" />
-                      GST Verified
-                    </Badge>
-                  )}
-                </div>
-
-                <h3 className="font-bold text-base text-slate-900 line-clamp-2 hover:text-orange-600 cursor-pointer">
-                  {item.title}
-                </h3>
-
-                <p className="text-xs font-medium text-slate-700">{item.businessName}</p>
-
-                <div className="flex items-center gap-1 text-xs text-slate-500">
-                  <MapPin className="h-3.5 w-3.5 text-slate-400" />
-                  <span>{item.city}, {item.state}</span>
-                </div>
-              </div>
-
-              <div className="mt-5 border-t border-slate-100 pt-4 flex items-center justify-between">
-                <div>
-                  <p className="text-sm font-bold text-slate-900">{item.price}</p>
-                  <p className="text-[11px] text-slate-400">{item.moq}</p>
-                </div>
-                <Link href={`/auth/login?redirect=/listings/${item.id}`}>
-                  <Button size="sm" variant="outline">
-                    View Contact
-                  </Button>
-                </Link>
-              </div>
-            </Card>
-          ))}
-        </div>
-      </section>
-
-      {/* How Merchant of India Works */}
-      <section className="bg-slate-100/70 border-y border-slate-200 py-12">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 space-y-8">
-          <div className="text-center max-w-2xl mx-auto space-y-2">
-            <h2 className="text-2xl font-bold tracking-tight text-slate-900">
-              How Merchant of India Empowers Business
-            </h2>
-            <p className="text-sm text-slate-600">
-              Designed for transparent business interactions with zero transaction cuts on your goods.
-            </p>
+      {/* Categories Grid */}
+      <section className="section categories-section">
+        <div className="container">
+          <div className="section-head">
+            <div>
+              <div className="eyebrow">EXPLORE OPPORTUNITIES</div>
+              <h2>Made for every industry</h2>
+              <p>Find what you need, whatever your business.</p>
+            </div>
+            <Link href="/products" className="text-link">
+              Explore all categories <SvgIcon name="right" size="sm" />
+            </Link>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            <Card className="text-center space-y-3">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-orange-100 text-orange-600 font-bold">
-                1
-              </div>
-              <h3 className="font-bold text-slate-900 text-sm">Post Requirements or Search</h3>
-              <p className="text-xs text-slate-500 leading-relaxed">
-                Submit an RFQ with your quantity, specifications, and delivery pincode or browse verified suppliers.
-              </p>
-            </Card>
-
-            <Card className="text-center space-y-3">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-100 text-emerald-600 font-bold">
-                2
-              </div>
-              <h3 className="font-bold text-slate-900 text-sm">Receive Direct Quotations</h3>
-              <p className="text-xs text-slate-500 leading-relaxed">
-                Verified manufacturers and service providers respond with competitive quotes and terms.
-              </p>
-            </Card>
-
-            <Card className="text-center space-y-3">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-blue-100 text-blue-600 font-bold">
-                3
-              </div>
-              <h3 className="font-bold text-slate-900 text-sm">Direct Negotiation &amp; Deal</h3>
-              <p className="text-xs text-slate-500 leading-relaxed">
-                Connect via authenticated chat, WhatsApp, or phone. Arrange custom payment and delivery terms directly.
-              </p>
-            </Card>
+          <div className="categories-grid">
+            {PREVIEW_CATEGORIES.map((cat, i) => (
+              <button
+                key={cat.name}
+                className={`category-card category-item-${i}`}
+                onClick={() => router.push(`/products?category=${encodeURIComponent(cat.name)}`)}
+              >
+                <span
+                  className="category-icon"
+                  style={{ "--tone": cat.bg, "--ink": cat.fg } as React.CSSProperties}
+                >
+                  <SvgIcon name={cat.icon} />
+                </span>
+                <strong>{cat.name}</strong>
+              </button>
+            ))}
           </div>
         </div>
       </section>
-    </div>
+
+      {/* Products Section */}
+      <section className="section alt products-section">
+        <div className="container">
+          <div className="section-head">
+            <div>
+              <div className="eyebrow">THE MARKETPLACE EDIT</div>
+              <h2>Products worth discovering</h2>
+              <p>Explore products from businesses across the country.</p>
+            </div>
+            <Link href="/products" className="text-link">
+              View all products <SvgIcon name="right" size="sm" />
+            </Link>
+          </div>
+
+          <div className="product-grid">
+            {productsOnly.map((p) => (
+              <ProductCard key={p.id} product={p} />
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Services Section */}
+      <section className="section services-section">
+        <div className="container">
+          <div className="section-head">
+            <div>
+              <div className="eyebrow">GOOD BUSINESS NEEDS GOOD PEOPLE</div>
+              <h2>Services to move you forward</h2>
+              <p>Connect with experts who can help you get things done.</p>
+            </div>
+            <Link href="/services" className="text-link">
+              Explore services <SvgIcon name="right" size="sm" />
+            </Link>
+          </div>
+
+          <div className="product-grid">
+            {servicesOnly.map((s) => (
+              <ProductCard key={s.id} product={s} />
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Suppliers Section */}
+      <section className="section alt suppliers-section">
+        <div className="container">
+          <div className="section-head">
+            <div>
+              <div className="eyebrow">CONNECTIONS THAT COUNT</div>
+              <h2>Businesses you can explore</h2>
+              <p>Get to know suppliers through profiles, ratings and response signals.</p>
+            </div>
+            <Link href="/suppliers" className="text-link">
+              See all suppliers <SvgIcon name="right" size="sm" />
+            </Link>
+          </div>
+
+          <div className="supplier-grid">
+            {PREVIEW_SUPPLIERS.slice(0, 3).map((sup) => (
+              <SupplierCard key={sup.id} supplier={sup} />
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* RFQ Band */}
+      <section className="section rfq-section">
+        <div className="container">
+          <div className="rfq-band">
+            <div>
+              <div className="badge warning" style={{ marginBottom: 12 }}>
+                <SvgIcon name="sparkles" size="sm" /> CAN&apos;T FIND YOUR EXACT MATCH?
+              </div>
+              <h2>
+                Tell the market <em>what you need.</em>
+              </h2>
+              <p>
+                Post a buying requirement in four easy steps and explore quotations in one place.
+              </p>
+              <div style={{ display: "flex", gap: 16, marginTop: 18, fontSize: 13, color: "#6b7280" }}>
+                <span>
+                  <SvgIcon name="check" size="sm" /> Describe your need
+                </span>
+                <span>
+                  <SvgIcon name="check" size="sm" /> Receive quotations
+                </span>
+              </div>
+            </div>
+
+            <div className="mini-rfq">
+              <p className="small strong" style={{ marginBottom: 10 }}>
+                Start with a product or service
+              </p>
+              <form onSubmit={handleMiniRfq} className="mini-rfq-form">
+                <input
+                  aria-label="Product or service"
+                  placeholder="e.g. 500 cotton t-shirts"
+                  value={miniRfqInput}
+                  onChange={(e) => setMiniRfqInput(e.target.value)}
+                />
+                <button type="submit" className="btn primary">
+                  Post requirement <SvgIcon name="right" size="sm" />
+                </button>
+              </form>
+              <p className="tiny muted" style={{ marginTop: 8 }}>
+                No purchase or payment required. Direct supplier negotiations.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Seller CTA Banner */}
+      <section className="section seller-section">
+        <div className="container">
+          <div className="seller-cta">
+            <div>
+              <p className="eyebrow" style={{ color: "#ffba70" }}>
+                FOR MANUFACTURERS, SELLERS &amp; EXPERTS
+              </p>
+              <h2>
+                Your next customer<br />
+                could be <em>right here.</em>
+              </h2>
+              <p style={{ maxWidth: 460 }}>
+                Create a business presence, showcase your offerings, and be discovered by buyers across India.
+              </p>
+              <Link href="/seller">
+                <button className="btn primary" style={{ marginTop: 18 }}>
+                  Explore selling <SvgIcon name="right" size="sm" />
+                </button>
+              </Link>
+            </div>
+            <div>
+              <div
+                style={{
+                  background: "#ffffff12",
+                  border: "1px solid #ffffff24",
+                  borderRadius: 16,
+                  padding: 24,
+                  minWidth: 260,
+                  textAlign: "center",
+                }}
+              >
+                <SvgIcon name="trending-up" size="lg" className="mx-auto" />
+                <h3 style={{ color: "#fff", marginTop: 10, fontSize: 16 }}>Verified Seller Badge</h3>
+                <p style={{ color: "#c5cedd", fontSize: 12, marginTop: 6 }}>
+                  Build credibility with GST &amp; MSME verification signals
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* How It Works Steps */}
+      <section className="section alt how-section">
+        <div className="container">
+          <div className="section-head" style={{ textAlign: "center", display: "block" }}>
+            <div className="eyebrow">A SIMPLER WAY TO CONNECT</div>
+            <h2>Three steps to better business</h2>
+            <p>Designed to help you move from discovery to conversation.</p>
+          </div>
+
+          <div className="steps-grid" style={{ marginTop: 35 }}>
+            {[
+              ["search", "Find what fits", "Explore the right products, services and suppliers across all Indian states."],
+              ["file", "Share your requirement", "Enquire directly or post what you need with quantity and target budget."],
+              ["message", "Make a connection", "Compare responses, receive GST quotes and continue direct conversation."],
+            ].map(([ico, t, d], k) => (
+              <div key={t} className="how-step">
+                <div className="how-icon">
+                  <span className="how-number">0{k + 1}</span>
+                  <SvgIcon name={ico} />
+                </div>
+                <h3>{t}</h3>
+                <p>{d}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+    </main>
   );
 }
