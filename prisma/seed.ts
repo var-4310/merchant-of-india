@@ -518,8 +518,11 @@ async function seed() {
      * two-sided lifecycle tier "ACCEPTED" that documents award state in the
      * preview dashboards; at the persistence layer that tier collapses into
      * QUOTED and the authoritative award lives on quotations.status (ACCEPTED).
-     * Revisit (add RFQStatus.ACCEPTED + migration) during the Phase-1.5
-     * table-backed RFQ/quote cutover when write paths move off the demo store.
+     * [Phase-1.5 — A5, ADR-006] The write cutover ADOPTED this mapping instead
+     * of extending RFQStatus: `src/modules/rfq/rfq-postgres.ts` derives the
+     * payload "ACCEPTED" tier on read (QUOTED + an accepted quotation) and the
+     * RFQ-not-active bid gate treats QUOTED-with-award as closed, so both
+     * adapters serve the same RFQ/quote vocabulary without a migration.
      */
     const RFQ_DB_STATUS: Record<string, "OPEN" | "QUOTED" | "CLOSED" | "CANCELLED"> = {
       OPEN: "OPEN",
@@ -554,6 +557,10 @@ async function seed() {
           targetBudget: rfq.targetBudget,
           expectedDeliveryDate: new Date("2026-11-20T00:00:00Z"),
           deliveryPincode: rfq.deliveryPincode,
+          // Phase-1.5 (A5): the payload contract renders deliveryCity/State, so
+          // reseeded PostgreSQL rows hydrate them exactly like the demo store.
+          deliveryCity: rfq.deliveryCity,
+          deliveryState: rfq.deliveryState,
           status: RFQ_DB_STATUS[rfq.status] ?? "OPEN",
           quotesCount: matchingQuotes.length,
         },

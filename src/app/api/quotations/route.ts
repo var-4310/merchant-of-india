@@ -11,6 +11,13 @@ import {
 import { PREVIEW_SUPPLIERS } from "@/data/previewCatalog";
 import type { SessionUser } from "@/lib/auth/session";
 import { maskSellerContact, resolveDemoSession } from "@/lib/auth/demo-session";
+import { getActiveDataAdapter } from "@/lib/db";
+import {
+  RfqServiceError,
+  applyPostgresQuotationDecision,
+  createPostgresQuotation,
+  listPostgresQuotations,
+} from "@/modules/rfq/rfq-postgres";
 import { notifyQuotationDecision, notifyQuotationReceived } from "@/modules/messaging/notifications";
 
 type QuotationPayload = QuotationItem & { contactShielded: boolean };
@@ -25,6 +32,8 @@ type QuotationPayload = QuotationItem & { contactShielded: boolean };
  * Every other requester receives fully usable commercial comparison data
  * (amounts, GST breakdown, terms, supplier business name) with the private
  * seller contact masked to the project-wide shield form "+91 98••• •••••".
+ * Shared verbatim across both adapters: the PostgreSQL read service returns
+ * the identical row shape plus the parent-RFQ index this sanitizer needs.
  */
 function buildQuotationPayload(
   quote: QuotationItem,
@@ -54,12 +63,80 @@ function buildQuotationPayload(
  * `mo_session` cookie (or the demo-preview buyer while the in-memory store is
  * the active adapter — see src/lib/auth/demo-session.ts), and each row is
  * masked or unmasked per the rules in buildQuotationPayload().
+ * [Phase-1.5] Under the postgres adapter rows come from the `quotations`
+ * table (meta.total = DB count vs store count in demo mode; every other field
+ * identical); DB failures degrade gracefully to the demo store, never a 500.
  */
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const requirementId = searchParams.get("requirementId");
   const status = searchParams.get("status");
 
+  interface QuotationFeedSource {
+    quotes: QuotationItem[];
+    rfqIndex: Map<string, BuyRequirementItem>;
+    total: number;
+    pending: number;
+    accepted: number;
+    rejected: number;
+  }
+
+  let feed: QuotationFeedSource;
+  if (getActiveDataAdapter() === "postgres") {
+    try {
+      const db = await listPostgresQuotations({ requirementId, status });
+      feed = {
+        quotes: db.quotes,
+        rfqIndex: db.rfqIndex,
+        total: db.meta.total,
+        pending: db.meta.pending,
+        accepted: db.meta.accepted,
+        rejected: db.meta.rejected,
+      };
+    } catch (error) {
+      console.warn(
+        "[api/quotations] PostgreSQL quotation feed failed; serving the in-memory demo feed.",
+        error
+      );
+      feed = collectDemoFeed(requirementId, status);
+    }
+  } else {
+    feed = collectDemoFeed(requirementId, status);
+  }
+
+  const { user: sessionUser } = resolveDemoSession(request);
+  const data = feed.quotes.map((q) => buildQuotationPayload(q, feed.rfqIndex, sessionUser));
+
+  return NextResponse.json({
+    success: true,
+    data,
+    meta: {
+      total: feed.total,
+      pending: feed.pending,
+      accepted: feed.accepted,
+      rejected: feed.rejected,
+      contactShieldedCount: data.filter((q) => q.contactShielded).length,
+      timestamp: new Date().toISOString(),
+    },
+  });
+}
+
+/**
+ * Historical in-memory source for the demo adapter / DB-failure fallback.
+ * Byte-identical to the pre-cutover handler: rows filtered in place, meta
+ * counts reported over the whole store (meta.total is the store count).
+ */
+function collectDemoFeed(
+  requirementId?: string | null | undefined,
+  status?: string | null | undefined
+): {
+  quotes: QuotationItem[];
+  rfqIndex: Map<string, BuyRequirementItem>;
+  total: number;
+  pending: number;
+  accepted: number;
+  rejected: number;
+} {
   let quotes = IN_MEMORY_QUOTATIONS;
   if (requirementId) {
     quotes = quotes.filter((q) => q.requirementId === requirementId);
@@ -67,23 +144,14 @@ export async function GET(request: NextRequest) {
   if (status) {
     quotes = quotes.filter((q) => q.status === status);
   }
-
-  const { user: sessionUser } = resolveDemoSession(request);
-  const rfqIndex = new Map(IN_MEMORY_RFQS.map((rfq) => [rfq.id, rfq]));
-  const data = quotes.map((q) => buildQuotationPayload(q, rfqIndex, sessionUser));
-
-  return NextResponse.json({
-    success: true,
-    data,
-    meta: {
-      total: IN_MEMORY_QUOTATIONS.length,
-      pending: IN_MEMORY_QUOTATIONS.filter((q) => q.status === "PENDING").length,
-      accepted: IN_MEMORY_QUOTATIONS.filter((q) => q.status === "ACCEPTED").length,
-      rejected: IN_MEMORY_QUOTATIONS.filter((q) => q.status === "REJECTED").length,
-      contactShieldedCount: data.filter((q) => q.contactShielded).length,
-      timestamp: new Date().toISOString(),
-    },
-  });
+  return {
+    quotes,
+    rfqIndex: new Map(IN_MEMORY_RFQS.map((rfq) => [rfq.id, rfq])),
+    total: IN_MEMORY_QUOTATIONS.length,
+    pending: IN_MEMORY_QUOTATIONS.filter((q) => q.status === "PENDING").length,
+    accepted: IN_MEMORY_QUOTATIONS.filter((q) => q.status === "ACCEPTED").length,
+    rejected: IN_MEMORY_QUOTATIONS.filter((q) => q.status === "REJECTED").length,
+  };
 }
 
 export async function POST(request: NextRequest) {
@@ -107,6 +175,50 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    if (getActiveDataAdapter() === "postgres") {
+      // [A5 / Phase-1.5] Table-backed quotation submission: server-computed
+      // GST, DB-level duplicate-bid guard (409 DUPLICATE_QUOTATION) and the
+      // RFQ-not-active gate (awarded/closed → 409 RFQ_NOT_ACTIVE) with the
+      // exact demo ladder. Seller identity resolves from sellerBusinessId →
+      // session business → business-name match; an unattributable bid is a
+      // 400 rather than a fabricated foreign key.
+      const { user: sessionUser } = resolveDemoSession(request);
+      try {
+        const { quotation, rfq } = await createPostgresQuotation({
+          requirementId: String(requirementId),
+          sellerBusinessId: sellerBusinessId ? String(sellerBusinessId) : undefined,
+          sellerBusinessName: String(sellerBusinessName),
+          sellerPhone: sellerPhone ? String(sellerPhone) : undefined,
+          quoteAmount: Number(quoteAmount),
+          gstRate: Number(gstRate),
+          validUntil: validUntil ? String(validUntil) : undefined,
+          terms: String(terms),
+          sessionUser,
+        });
+
+        // [A6 / Phase 5] Notify the RFQ owner buyer that a new quotation
+        // arrived (real usr_* / biz-* ids; in-memory notification log).
+        notifyQuotationReceived(quotation, rfq);
+
+        return NextResponse.json({
+          success: true,
+          data: quotation,
+        });
+      } catch (error) {
+        if (error instanceof RfqServiceError) {
+          return NextResponse.json(
+            { success: false, error: { code: error.code, message: error.message } },
+            { status: error.status }
+          );
+        }
+        return NextResponse.json(
+          { success: false, error: { code: "SERVER_ERROR", message: "Failed to submit quotation", details: String(error) } },
+          { status: 500 }
+        );
+      }
+    }
+
+    // --- local-fallback demo path: byte-identical pre-cutover behavior ---
     const rfq = IN_MEMORY_RFQS.find((r) => r.id === requirementId);
     if (!rfq) {
       return NextResponse.json(
@@ -194,7 +306,8 @@ export async function POST(request: NextRequest) {
 }
 
 /**
- * Buyer decision endpoint: PENDING -> ACCEPTED | REJECTED, persisted in the store.
+ * Buyer decision endpoint: PENDING -> ACCEPTED | REJECTED, persisted per the
+ * active adapter (demo store or the SERIALIZABLE PostgreSQL transaction).
  *
  * [F-002] Session ownership gate (checked after request-shape validation and
  * before any state mutation).
@@ -210,6 +323,11 @@ export async function POST(request: NextRequest) {
  *   resolveDemoSession(), so the preview matrix keeps working without an
  *   account. When a real PostgreSQL adapter is live this fallback deactivates
  *   cleanly and cookie-less requests receive 401 UNAUTHORIZED.
+ * - [Phase-1.5] Postgres decisions run inside a SERIALIZABLE transaction
+ *   (src/modules/rfq/rfq-postgres.ts): a concurrent second award for the same
+ *   requirement aborts as 409 QUOTE_ALREADY_ACCEPTED, never a silent
+ *   overwrite; award state lives on quotations.status with the payload tier
+ *   derived (ADR-006), keeping the response contract identical.
  */
 export async function PATCH(request: NextRequest) {
   try {
@@ -242,6 +360,41 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
+    if (getActiveDataAdapter() === "postgres") {
+      // [A5 / Phase-1.5] Ownership (404/403) and lifecycle (409) checks run
+      // transactionally under SERIALIZABLE isolation — see the module.
+      try {
+        const result = await applyPostgresQuotationDecision({
+          quotationId: String(quotationId),
+          nextStatus,
+          sessionUser,
+        });
+
+        // [A6 / Phase 5] Notify the seller business about the award / rejection.
+        notifyQuotationDecision(result.quotation, result.rfq);
+
+        return NextResponse.json({
+          success: true,
+          data: {
+            quotation: result.quotation,
+            requirement: result.rfq,
+          },
+        });
+      } catch (error) {
+        if (error instanceof RfqServiceError) {
+          return NextResponse.json(
+            { success: false, error: { code: error.code, message: error.message } },
+            { status: error.status }
+          );
+        }
+        return NextResponse.json(
+          { success: false, error: { code: "SERVER_ERROR", message: "Failed to update quotation", details: String(error) } },
+          { status: 500 }
+        );
+      }
+    }
+
+    // --- local-fallback demo path: byte-identical pre-cutover behavior ---
     const quote = IN_MEMORY_QUOTATIONS.find((q) => q.id === quotationId);
     if (!quote) {
       return NextResponse.json(

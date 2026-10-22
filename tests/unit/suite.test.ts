@@ -707,6 +707,324 @@ async function runTestSuite() {
     "Every category node exposes the onboarding CategoryOption contract fields"
   );
 
+  // 8f. Phase-1.5 write cutover — RFQ & quotation persistence on the
+  // PostgreSQL adapter. Runs against the live local DB like block 8 (prisma-
+  // backed), but SKIPS cleanly when PostgreSQL is unreachable so CI without a
+  // DB stays green. Every probe row + in-memory notification created here is
+  // deleted/restored, so seed counts stay clean across suite runs.
+  console.log("[TEST 8f] Testing Phase-1.5 RFQ/quotations write cutover (PostgreSQL adapter)...");
+  const pgDb = await import("../../src/lib/db");
+  const notifications8f = await import("../../src/modules/messaging/notifications");
+  let pgReachable = false;
+  try {
+    await pgDb.prisma.$queryRaw`SELECT 1`;
+    pgReachable = true;
+  } catch (dbErr) {
+    console.warn(
+      "[TEST 8f] SKIPPED — PostgreSQL unreachable in this environment:",
+      String(dbErr).slice(0, 120)
+    );
+  }
+
+  if (pgReachable) {
+    const rfqRoute = await import("../../src/app/api/rfq/route");
+    const quotationsRoute = await import("../../src/app/api/quotations/route");
+
+    function pgJsonRequest(url: string, method: string, body?: unknown, cookie?: string) {
+      return new NextRequest(url, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          ...(cookie ? { cookie } : {}),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    }
+
+    const adapterBefore8f = RUNTIME_ENV.DATA_ADAPTER;
+    const notificationsBefore8f = structuredClone(notifications8f.IN_MEMORY_NOTIFICATIONS);
+    const baselineRfqCount = await pgDb.prisma.buyRequirement.count();
+    const baselineQuoteCount = await pgDb.prisma.quotation.count();
+    const baselinePendingCount = await pgDb.prisma.quotation.count({ where: { status: "PENDING" } });
+    const baselineAcceptedCount = await pgDb.prisma.quotation.count({ where: { status: "ACCEPTED" } });
+    /** Only dynamically created probe DB ids are swept — seeded rows are never touched. */
+    const probeRfqIds: string[] = [];
+
+    RUNTIME_ENV.DATA_ADAPTER = "postgres";
+    try {
+      // --- 8f.1 RFQ creation into the table + payload contract parity ------
+      const rfqRes = await rfqRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/rfq", "POST", {
+          title: "A5 Phase-1.5 cutover probe — 25 ton hydraulic jack units",
+          categorySlug: "industrial-machinery-tools",
+          categoryName: "Industrial Machinery & Tools",
+          description: "Live-adapter write-path probe from the QA suite.",
+          quantity: 25,
+          unit: "units",
+          targetBudget: 460000,
+          deliveryPincode: "141003",
+          deliveryCity: "Ludhiana",
+          deliveryState: "Punjab",
+        }, ownerCookie())
+      );
+      assert.strictEqual(rfqRes.status, 200, "PG RFQ POST must succeed for a sessioned buyer");
+      const probeRfq = (await rfqRes.json()).data as BuyRequirementItem;
+      assert.ok(probeRfq.id, "PG-created RFQ carries a DB id");
+      assert.ok(!IN_MEMORY_RFQS.some((r) => r.id === probeRfq.id), "Probe must be a DB row, not a demo-store row");
+      assert.strictEqual(probeRfq.buyerId, "usr_buyer_delhi", "Session buyer must own the inserted row");
+      assert.strictEqual(probeRfq.buyerName, "Rajiv Sharma (Precision Tools Pvt Ltd)");
+      assert.strictEqual(probeRfq.status, "OPEN");
+      assert.strictEqual(probeRfq.quotesCount, 0);
+      assert.strictEqual(probeRfq.deliveryCity, "Ludhiana", "Delivery city must persist on the table");
+      assert.strictEqual(probeRfq.deliveryState, "Punjab");
+      assert.strictEqual(probeRfq.categorySlug, "industrial-machinery-tools", "Category FK resolves from the taxonomized slug");
+      assert.strictEqual(probeRfq.categoryName, "Industrial Machinery & Tools");
+      probeRfqIds.push(probeRfq.id);
+
+      const probeRow = await pgDb.prisma.buyRequirement.findUnique({
+        where: { id: probeRfq.id },
+        include: { buyer: { select: { fullName: true } } },
+      });
+      assert.ok(probeRow, "RFQ must exist in buy_requirements");
+      assert.strictEqual(probeRow!.status, "OPEN");
+      assert.strictEqual(probeRow!.quotesCount, 0);
+      assert.strictEqual(probeRow!.deliveryCity, "Ludhiana");
+      assert.strictEqual(probeRow!.buyer!.fullName, "Rajiv Sharma (Precision Tools Pvt Ltd)");
+
+      // Cookie-less PG RFQ POST is refused — registered-buyer gate (ADR-006).
+      const anonRfqPost = await rfqRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/rfq", "POST", {
+          title: "Anonymous must be 401",
+          description: "Cookie-less postgres posture",
+          quantity: 1,
+          unit: "units",
+          deliveryPincode: "110001",
+        })
+      );
+      assert.strictEqual(anonRfqPost.status, 401, "Cookie-less RFQ POST must be 401 in postgres mode");
+      assert.strictEqual((await anonRfqPost.json()).error.code, "UNAUTHORIZED");
+
+      // GET feed serves table rows incl. the probe + value-parity seeded rows.
+      const feedRes = await rfqRoute.GET();
+      const feedJson = await feedRes.json();
+      assert.strictEqual(feedJson.success, true);
+      const feedData = feedJson.data as BuyRequirementItem[];
+      assert.ok(feedData.length >= baselineRfqCount + 1, "Feed must expose the DB rows");
+      const feedProbe = feedData.find((r) => r.id === probeRfq.id);
+      assert.ok(feedProbe, "Probe RFQ must appear in the feed");
+      const seedFeedRow = feedData.find((r) => r.id === "rfq-101");
+      assert.ok(seedFeedRow && seedFeedRow.deliveryCity === "New Delhi", "Seeded row renders its persisted delivery city");
+
+      // --- 8f.2 Quotation submission → GST math, quotesCount + OPEN→QUOTED.
+      const quoteRes = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: probeRfq.id,
+          sellerBusinessId: "biz-ludhiana-steel-traders",
+          sellerBusinessName: "Ludhiana Steel Traders",
+          quoteAmount: 40000,
+          gstRate: 18,
+          terms: "Phase-1.5 probe terms",
+        }, ownerCookie())
+      );
+      assert.strictEqual(quoteRes.status, 200, "PG quotation POST must succeed");
+      const probeQuote = (await quoteRes.json()).data as QuotationItem;
+      assert.strictEqual(probeQuote.requirementId, probeRfq.id);
+      assert.strictEqual(probeQuote.status, "PENDING");
+      assert.strictEqual(probeQuote.gstAmount, 7200, "Server-computed 18% GST must persist");
+      assert.strictEqual(probeQuote.totalAmount, 47200, "Invoice total must carry the computed GST");
+      assert.strictEqual(probeQuote.sellerVerified, false, "PENDING-verification businesses stay unverified");
+      assert.ok(probeQuote.sellerPhone.startsWith("+91"), "Seller contact resolves from the business owner join");
+
+      const rfqAfter = await pgDb.prisma.buyRequirement.findUnique({ where: { id: probeRfq.id } });
+      assert.strictEqual(rfqAfter!.quotesCount, 1, "quotesCount must increment transactionally");
+      assert.strictEqual(rfqAfter!.status, "QUOTED", "First bid must advance OPEN → QUOTED");
+
+      // Duplicate business bid → DB-level unique guard surfaces as 409.
+      const duplicateRes = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: probeRfq.id,
+          sellerBusinessId: "biz-ludhiana-steel-traders",
+          sellerBusinessName: "Ludhiana Steel Traders",
+          quoteAmount: 38000,
+          gstRate: 18,
+          terms: "Duplicate probe",
+        }, ownerCookie())
+      );
+      assert.strictEqual(duplicateRes.status, 409);
+      assert.strictEqual((await duplicateRes.json()).error.code, "DUPLICATE_QUOTATION");
+
+      // A different business may still bid on the same requirement.
+      const secondRes = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: probeRfq.id,
+          sellerBusinessId: "biz-bharat-fasteners",
+          sellerBusinessName: "Bharat Fasteners & Alloys Ltd.",
+          quoteAmount: 39000,
+          gstRate: 18,
+          terms: "Second-bid probe",
+        })
+      );
+      assert.strictEqual(secondRes.status, 200, "A second distinct business may bid");
+      const secondQuote = (await secondRes.json()).data as QuotationItem;
+      assert.strictEqual(secondQuote.sellerVerified, true, "VERIFIED businesses flag verified");
+      const rfqAfterSecond = await pgDb.prisma.buyRequirement.findUnique({ where: { id: probeRfq.id } });
+      assert.strictEqual(rfqAfterSecond!.quotesCount, 2);
+
+      // --- 8f.3 Award under SERIALIZABLE transaction — derived ACCEPTED tier.
+      const acceptRes = await quotationsRoute.PATCH(
+        patchRequest({ quotationId: probeQuote.id, status: "ACCEPTED" }, ownerCookie())
+      );
+      assert.strictEqual(acceptRes.status, 200, "Owner award must succeed on live rows");
+      const acceptJson = await acceptRes.json();
+      assert.strictEqual(acceptJson.data.quotation.status, "ACCEPTED");
+      assert.strictEqual(acceptJson.data.requirement.status, "ACCEPTED", "Payload must derive the ACCEPTED award tier");
+
+      const dbAwardRow = await pgDb.prisma.quotation.findUnique({ where: { id: probeQuote.id } });
+      assert.strictEqual(dbAwardRow!.status, "ACCEPTED");
+      const dbAwardedRfq = await pgDb.prisma.buyRequirement.findUnique({ where: { id: probeRfq.id } });
+      assert.strictEqual(
+        dbAwardedRfq!.status,
+        "QUOTED",
+        "ADR-006: the DB keeps the award on quotations.status (no RFQStatus.ACCEPTED migration)"
+      );
+
+      // Double-award must abort as 409 — never a silent overwrite.
+      const doubleAward = await quotationsRoute.PATCH(
+        patchRequest({ quotationId: secondQuote.id, status: "ACCEPTED" }, ownerCookie())
+      );
+      assert.strictEqual(doubleAward.status, 409);
+      const doubleAwardJson = await doubleAward.json();
+      assert.strictEqual(doubleAwardJson.error.code, "QUOTE_ALREADY_ACCEPTED");
+      const loserRow = await pgDb.prisma.quotation.findUnique({ where: { id: secondQuote.id } });
+      assert.strictEqual(loserRow!.status, "PENDING", "Double-award must not mutate the losing quote");
+
+      // Terminal accepted quote cannot flip back.
+      const flipBack = await quotationsRoute.PATCH(
+        patchRequest({ quotationId: probeQuote.id, status: "REJECTED" }, ownerCookie())
+      );
+      assert.strictEqual(flipBack.status, 409);
+      assert.strictEqual((await flipBack.json()).error.code, "INVALID_TRANSITION");
+
+      // Authorization ladder on live rows: wrong-owner 403, cookie-less 401.
+      const forbiddenPatch = await quotationsRoute.PATCH(
+        patchRequest({ quotationId: secondQuote.id, status: "ACCEPTED" }, attackerCookie())
+      );
+      assert.strictEqual(forbiddenPatch.status, 403);
+      assert.strictEqual((await forbiddenPatch.json()).error.code, "FORBIDDEN");
+      const unauthorizedPatch = await quotationsRoute.PATCH(
+        patchRequest({ quotationId: secondQuote.id, status: "ACCEPTED" })
+      );
+      assert.strictEqual(unauthorizedPatch.status, 401);
+      assert.strictEqual((await unauthorizedPatch.json()).error.code, "UNAUTHORIZED");
+
+      // Awarded requirement refuses further bids (RFQ_NOT_ACTIVE preserved).
+      const postAwardBid = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: probeRfq.id,
+          sellerBusinessId: "biz-deccan-paper",
+          sellerBusinessName: "Deccan Paper Crafts & Packaging",
+          quoteAmount: 50000,
+          gstRate: 18,
+          terms: "Post-award probe",
+        })
+      );
+      assert.strictEqual(postAwardBid.status, 409);
+      assert.strictEqual((await postAwardBid.json()).error.code, "RFQ_NOT_ACTIVE");
+
+      // --- 8f.4 Filtered feed + shielding on DB rows; meta.total = DB count.
+      const filteredRes = await quotationsRoute.GET(
+        new NextRequest(`http://localhost:3000/api/quotations?requirementId=${probeRfq.id}`)
+      );
+      const filteredJson = await filteredRes.json();
+      assert.strictEqual(filteredJson.data.length, 2, "Requirement filter must expose exactly the two probe bids");
+      assert.strictEqual(filteredJson.meta.total, baselineQuoteCount + 2, "meta.total reports the unfiltered DB count");
+      assert.strictEqual(filteredJson.meta.pending, baselinePendingCount + 1, "meta.pending counts PENDING rows across the DB");
+      assert.strictEqual(filteredJson.meta.accepted, baselineAcceptedCount + 1, "meta.accepted counts ACCEPTED rows across the DB");
+
+      const anonRow = (filteredJson.data as QuotationPayloadRow[]).find((q) => q.id === probeQuote.id)!;
+      assert.strictEqual(anonRow.contactShielded, true, "Cookie-less postgres GET keeps the contract shield");
+      assert.ok(!anonRow.sellerPhone.includes("9810581184"), "Raw seller phone must never leak anonymously");
+
+      const ownerFiltered = await quotationsRoute.GET(
+        new NextRequest(`http://localhost:3000/api/quotations?requirementId=${probeRfq.id}`, {
+          headers: { cookie: ownerCookie() },
+        })
+      );
+      const ownerRow = ((await ownerFiltered.json()).data as QuotationPayloadRow[]).find(
+        (q) => q.id === probeQuote.id
+      )!;
+      assert.strictEqual(ownerRow.contactShielded, false, "Owning buyer unlocks seller contact on their RFQ");
+      assert.strictEqual(ownerRow.sellerPhone, "+919810581184", "Unmasked contact comes from the DB join");
+
+      // --- 8f.5 Notification hooks fire on the postgres write path (in-memory log).
+      const rfqMatch = notifications8f.IN_MEMORY_NOTIFICATIONS.find(
+        (n) => n.eventType === "RFQ_MATCH" && n.meta.rfqId === probeRfq.id
+      );
+      assert.ok(rfqMatch, "RFQ creation must fan out category-matched notifications");
+      assert.ok(
+        ["biz-bharat-fasteners", "biz-deccan-paper"].includes(rfqMatch!.recipientId),
+        "Recipient ids are the real DB business ids"
+      );
+      const received = notifications8f.IN_MEMORY_NOTIFICATIONS.find(
+        (n) => n.dedupeKey === `quotation-received:${probeQuote.id}`
+      );
+      assert.ok(received, "Quotation POST must alert the buyer");
+      assert.strictEqual(received!.recipientId, "usr_buyer_delhi");
+      const decision = notifications8f.IN_MEMORY_NOTIFICATIONS.find(
+        (n) => n.dedupeKey === `quotation-decision:${probeQuote.id}:accepted`
+      );
+      assert.ok(decision, "PATCH accept must notify the winning business");
+      assert.strictEqual(decision!.recipientId, "biz-ludhiana-steel-traders");
+
+      // --- 8f.6 Ladder preservation on unknown rows (404, not 500).
+      const unknownQuote = await quotationsRoute.PATCH(
+        patchRequest({ quotationId: "quo-does-not-exist", status: "REJECTED" }, ownerCookie())
+      );
+      assert.strictEqual(unknownQuote.status, 404);
+      assert.strictEqual((await unknownQuote.json()).error.code, "NOT_FOUND");
+
+      const unknownRfqBid = await quotationsRoute.POST(
+        pgJsonRequest("http://localhost:3000/api/quotations", "POST", {
+          requirementId: "rfq-does-not-exist",
+          sellerBusinessName: "Probe Co.",
+          quoteAmount: 1000,
+          terms: "t",
+        })
+      );
+      assert.strictEqual(unknownRfqBid.status, 404);
+      assert.strictEqual((await unknownRfqBid.json()).error.code, "NOT_FOUND");
+    } finally {
+      // Probe cleanup: quotations first (FK), then the requirements, then the
+      // in-memory notification rows created by this battery. Count mismatches
+      // warn (never mask an earlier assertion failure) — sweep verification is
+      // additionally proven via psql in the runtime smoke.
+      try {
+        for (const rfqId of probeRfqIds) {
+          await pgDb.prisma.quotation.deleteMany({ where: { requirementId: rfqId } });
+          await pgDb.prisma.buyRequirement.deleteMany({ where: { id: rfqId } });
+        }
+      } catch (sweepErr) {
+        console.warn("[TEST 8f] Probe sweep encountered a DB error:", sweepErr);
+      }
+      try {
+        const sweptRfqCount = await pgDb.prisma.buyRequirement.count();
+        const sweptQuoteCount = await pgDb.prisma.quotation.count();
+        if (sweptRfqCount !== baselineRfqCount) {
+          console.warn("[TEST 8f] WARNING: RFQ probe sweep did not restore seed counts:", sweptRfqCount, "!=", baselineRfqCount);
+        }
+        if (sweptQuoteCount !== baselineQuoteCount) {
+          console.warn("[TEST 8f] WARNING: quotation probe sweep did not restore seed counts:", sweptQuoteCount, "!=", baselineQuoteCount);
+        }
+      } catch (countErr) {
+        console.warn("[TEST 8f] Probe count verification failed:", countErr);
+      }
+      notifications8f.IN_MEMORY_NOTIFICATIONS.length = 0;
+      notifications8f.IN_MEMORY_NOTIFICATIONS.push(...notificationsBefore8f);
+      if (adapterBefore8f === undefined) delete RUNTIME_ENV.DATA_ADAPTER;
+      else RUNTIME_ENV.DATA_ADAPTER = adapterBefore8f;
+    }
+  }
+
   // 8. Test A7 Admin Moderation, Verification & Audit Logs
   console.log("[TEST 9/9] Testing A7 Admin Verification & Audit Logging...");
   const { ADMIN_VERIFICATIONS, ADMIN_AUDIT_LOGS } = await import("../../src/data/adminStore");
@@ -728,6 +1046,14 @@ async function runTestSuite() {
 
   const notificationSeedsSnapshot = structuredClone(notificationsModule.IN_MEMORY_NOTIFICATIONS);
   const storeMutationSnapshot = snapshotStores();
+
+  // [A5 Phase-1.5]: this battery exercises the in-memory demo stores /
+  // notification log directly. Pin DATA_ADAPTER=local-fallback (the same
+  // pattern as the 6c-6g quotation battery) so the RFQ/quote POSTs below keep
+  // hitting the demo stores (byte-identical) instead of writing probe rows
+  // into the live PostgreSQL tables after the write cutover.
+  const adapterBeforeA6 = RUNTIME_ENV.DATA_ADAPTER;
+  RUNTIME_ENV.DATA_ADAPTER = "local-fallback";
 
   try {
     notificationsModule.IN_MEMORY_NOTIFICATIONS.length = 0;
@@ -1134,6 +1460,8 @@ async function runTestSuite() {
     restoreStores(storeMutationSnapshot);
     notificationsModule.IN_MEMORY_NOTIFICATIONS.length = 0;
     notificationsModule.IN_MEMORY_NOTIFICATIONS.push(...notificationSeedsSnapshot);
+    if (adapterBeforeA6 === undefined) delete RUNTIME_ENV.DATA_ADAPTER;
+    else RUNTIME_ENV.DATA_ADAPTER = adapterBeforeA6;
   }
 
   console.log("=== ALL QA & SECURITY TESTS PASSED SUCCESSFULLY! ===");

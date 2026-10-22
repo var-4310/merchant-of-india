@@ -220,6 +220,12 @@ model BuyRequirement {
   targetBudget         Float?
   expectedDeliveryDate DateTime?
   deliveryPincode      String
+  // Phase-1.5 (A5): the RFQ route payload contract (BuyRequirementItem) renders
+  // `deliveryCity` / `deliveryState` on /rfq/leads and /buyer/quotes, so the
+  // live adapter persists them too. Defaults mirror the demo-store POST
+  // fallbacks ("Pan-India" / "All India") for rows written before the cutover.
+  deliveryCity         String    @default("Pan-India")
+  deliveryState        String    @default("All India")
   status               RFQStatus @default(OPEN)
   quotesCount          Int       @default(0)
   createdAt            DateTime  @default(now())
