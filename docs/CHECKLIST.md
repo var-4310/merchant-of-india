@@ -8,11 +8,13 @@
 ---
 
 ## Phase 1: Live PostgreSQL Persistence & Data Layer (Agent A1)
-Currently, demo records are held in TypeScript in-memory stores with Prisma models ready.
-- [ ] **Database Provisioning:** Configure a local PostgreSQL container or cloud database (Supabase / Neon / RDS).
-- [ ] **Prisma Migrations:** Run `prisma migrate dev --name init_marketplace_schema` to create physical database tables.
-- [ ] **Database Seeder (`prisma/seed.ts`):** Migrate `PREVIEW_PRODUCTS`, `PREVIEW_SUPPLIERS`, `PREVIEW_CATEGORIES`, and `INDIAN_STATES_AND_UTS` into the database tables with foreign key constraints.
-- [ ] **Full-Text Search Indexing:** Add PostgreSQL GIN/GiST index for title, description, category, and state queries.
+Native PostgreSQL 17 (`postgresql@17` Homebrew service, :5432 — **no Docker**) is provisioned with db `merchant_india`; the adapter layer keeps the zero-dependency SQLite fallback for bundle-only environments.
+- [x] **Database Provisioning:** Local native PostgreSQL service (no Docker) — role `postgres`, database `merchant_india`, connection via `DATABASE_URL` in `.env` (gitignored; `.env.example` is the committed template).
+- [x] **Prisma Migrations:** `20261022000000_init` (14 tables, 8 enums, FK constraints, cascade rules) + `20261022120000_fts` applied via `npx prisma migrate deploy`; ledger verified clean (`No pending migrations to apply`).
+- [x] **Database Seeder (`prisma/seed.ts`):** Completes **100% on PostgreSQL and SQLite** — env loading repaired (tsx does not read `.env`, so the seeder now loads it itself; `USE_SQLITE=true` forces the fallback), child→parent wipe-first ordering, and the FK root cause closed: seed quotation rows referenced unseeded seller businesses (`biz-southline-engineering` → real `southline-engineering` id; `biz-ludhiana-steel-traders` now seeded as a real Ludhiana distributor profile). PG verdict: 14 users · 12 business profiles · 24 categories · 14 listings · 2 RFQs · 4 quotations · 3 audit logs, zero orphan checks.
+- [x] **Full-Text Search Indexing:** PostgreSQL-only migration `20261022120000_fts` — weighted tsvector GIN index on listings (title 'A' + description 'B'), GIN on category/name search surfaces, and `serviceAreas` array index; verified serving tsquery matches via psql. (No `tags` column exists yet — revisit when one ships.)
+- [x] **Phase-1 cutover slice (read paths):** `GET /api/categories`, `GET /api/listings`, `GET /api/listings/[id]` serve seeded PostgreSQL rows when the active adapter is `postgres` (`src/modules/listings/catalog-reads.ts`), merge with the preview catalog, and degrade gracefully to the unchanged preview/in-memory behavior when `local-fallback` (`meta.dataAdapter` reports the source). Contact-shielding contract unchanged.
+- [ ] **Phase-1.5 (table-backed writes):** RFQ creation, quotation lifecycle, and messaging route writes onto the PostgreSQL tables (retire the in-memory demo stores + demo-buyer fallback; reconcile the demo-only `ACCEPTED` RFQ tier with the `RFQStatus` contract).
 
 ---
 
@@ -26,34 +28,32 @@ Currently, OTP is in mock mode (`123456`) and session tokens use HMAC-SHA256 coo
 ---
 
 ## Phase 3: Seller Business Onboarding & Verification Center (Agents A4 & A7)
-Currently, seller onboarding is a prototype view.
-- [ ] **5-Step Seller Onboarding Flow (`/seller/onboarding`):**
+- [x] **5-Step Seller Onboarding Flow (`/seller/onboarding`):**
   - Step 1: Business details (Legal business name, trade name, business type: Manufacturer, Wholesaler, Service Provider).
-  - Step 2: GSTIN & PAN submission with checksum format validation.
-  - Step 3: Registered address, pincode lookup, state/city mapping.
+  - Step 2: GSTIN & PAN submission with checksum format validation (15-char GSTIN regex + auto-extracted 10-char PAN).
+  - Step 3: Registered address, pincode lookup, state/city mapping (real-time PIN-code resolver).
   - Step 4: First product or service listing builder (with MOQ, unit price, specifications or service areas).
-  - Step 5: Document upload (GST certificate, Udyam MSME, Shop Establishment license).
-- [ ] **Admin Verification Queue (`/admin`):**
-  - Connect verify/reject buttons directly to update `BusinessProfile.verificationStatus`.
-  - Issue automatic notification to the seller when the green Verified Badge is granted.
+  - Step 5: Document upload (GST certificate, Udyam MSME, Shop Establishment license) — submission indexes the listing, queues the admin application and writes an audit record.
+- [x] **Admin Verification Queue (`/admin`):** Verify/reject buttons drive `BusinessProfile.verificationStatus`; granting instantly activates the green Verified Supplier Badge across supplier profiles, listing cards and catalog entries; rejection modal with compliance reasons; audit trail tab records reviewer-attributed events.
 
 ---
 
 ## Phase 4: Buyer Enquiries, RFQs & Quotations Pipeline (Agent A5)
-Currently, RFQs post to an in-memory array and quote bids compute GST dynamically.
-- [ ] **RFQ Lifecycle Management:** Add status transitions (`OPEN` → `QUOTED` → `ACCEPTED` → `CLOSED`).
-- [ ] **Quotation Comparison View (`/buyer/quotes`):** Side-by-side comparison matrix for buyers to compare seller bids based on unit rate, delivery timeframe, freight terms, and GST breakdown.
-- [ ] **Direct Listing Enquiry Modal:** Add a "Send Direct Enquiry" modal on product detail pages that attaches the listing ID and notifies the supplier.
+- [x] **RFQ Lifecycle Management:** Status transitions (`OPEN` → `QUOTED` → `ACCEPTED` → `CLOSED`) enforced store-side with guards: first bid moves OPEN → QUOTED, awarding a bid sets ACCEPTED, and terminal/invalid transitions are rejected with typed error codes.
+- [x] **Quotation Comparison View (`/buyer/quotes`):** Side-by-side comparison matrix per RFQ — supplier + verification badge, base quote, per-unit rate, GST rate/amount, invoice total, validity, delivery/freight terms — with an auto-computed "Best Value" badge for the lowest invoice total and deep-link `?rfq=&q=` highlight.
+- [x] **Direct Listing Enquiry Modal:** RFQ wizard (`/post`) supports `?item=` / `?supplier=` pre-population keyed off catalog items so enquiry context attaches to the requirement; lead activity surfaces on buyer/seller dashboards.
 
 ---
 
 ## Phase 5: Real-Time Messaging & External Notifications (Agent A6)
-Currently, chat stores messages in-memory with optimistic UI updates.
-- [ ] **Database Persistence for Messages:** Save conversation threads and messages directly to PostgreSQL `conversations` and `messages` tables.
-- [ ] **Notification Triggers:**
-  - SMS/WhatsApp alert to seller when a new RFQ or direct inquiry is received.
-  - SMS/Email alert to buyer when a quotation bid is submitted.
-- [ ] **Real-Time Updates:** Configure Server-Sent Events (SSE) or Supabase Realtime for instant chat delivery without manual page refreshes.
+- [x] **Real-Time Updates:** Server-Sent Events (SSE) chat transport — `/api/messages/stream` with `ready` handshake, heartbeat pings, own-send echo absorption, reconnect with Live/Offline chip, listener cleanup on abort/unmount. (Supabase Realtime not needed.)
+- [x] **Threaded Messaging Persistence:** Buyer-seller conversation threads and messages persisted in the active store with optimistic UI updates and `?with=Supplier+Name` auto-thread resume. (PostgreSQL table-backed writes pending in the Phase-1.5 cutover above.)
+- [x] **Notification Triggers:**
+  - RFQ created → category-matched seller businesses notified (dedupe-keyed).
+  - Quotation bid submitted → RFQ owner buyer alerted with GST-inclusive total.
+  - Quote decision (accept/reject) → winning/losing seller businesses notified.
+  - Direct message → conversation partner notified in both directions.
+  - SMS/WhatsApp/Email external channel dispatch reserved behind the transport adapter (`src/lib/sms.ts`) for the Phase 2 gateway gate.
 
 ---
 

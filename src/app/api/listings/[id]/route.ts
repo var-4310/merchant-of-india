@@ -1,13 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
-import { SEED_LISTINGS } from "@/data/listings";
+import { findCatalogListing } from "@/modules/listings/catalog-reads";
 import { verifySessionToken } from "@/lib/auth/session";
 
+/**
+ * [Phase 1 cutover — read paths] Detail lookup first hits the seeded
+ * PostgreSQL catalog when the active adapter is postgres (matches by listing id
+ * or slug), falling back to the legacy static source on a miss. Contact
+ * shielding behavior is identical in both modes (Blueprint rule #6).
+ */
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const listing = SEED_LISTINGS.find((item) => item.id === id || item.slug === id);
+  const { source, listing } = await findCatalogListing(id);
 
   if (!listing) {
     return NextResponse.json(
@@ -29,11 +35,19 @@ export async function GET(
         ...publicListing,
         contactShielded: true,
       },
+      meta: {
+        dataAdapter: source,
+        timestamp: new Date().toISOString(),
+      },
     });
   }
 
   return NextResponse.json({
     success: true,
     data: listing,
+    meta: {
+      dataAdapter: source,
+      timestamp: new Date().toISOString(),
+    },
   });
 }

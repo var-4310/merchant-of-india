@@ -21,22 +21,72 @@ import { ADMIN_VERIFICATIONS } from "../src/data/adminStore";
  * 8. Verification Audit Logs & Initial Reviews
  *
  * Supports both PostgreSQL (Supabase/Neon/RDS) and Local SQLite development fallback.
+ *
+ * Adapter resolution:
+ * - `USE_SQLITE=true`        → always seed the local SQLite bundle (prisma/dev.db).
+ * - PostgreSQL DATABASE_URL  → seed the live PostgreSQL database (default).
+ * - No usable DATABASE_URL   → auto-provision and seed the SQLite bundle.
  */
 
+/**
+ * Minimal dotenv-style `.env` loader (dependency-free, set-if-unset).
+ * `tsx prisma/seed.ts` (npm run db:seed / npx prisma db seed) does NOT load
+ * `.env` the way the Prisma CLI does, so without this the PostgreSQL URL is
+ * missing and the seeder silently runs against the SQLite fallback bundle.
+ * Pre-existing environment variables always win over `.env` values.
+ */
+function loadRootEnvFile(explicitPath?: string) {
+  const envPath = explicitPath || path.resolve(process.cwd(), ".env");
+  if (!fs.existsSync(envPath)) return 0;
+  try {
+    const lines = fs.readFileSync(envPath, "utf8").split(/\r?\n/);
+    let applied = 0;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      let value = line.slice(eq + 1).trim();
+      // Strip inline comments and one level of surrounding quotes.
+      const hash = value.indexOf(" #");
+      if (value.startsWith('"') || value.startsWith("'")) {
+        const quote = value[0];
+        const end = value.indexOf(quote, 1);
+        if (end > 0) value = value.slice(1, end);
+      } else if (hash >= 0) {
+        value = value.slice(0, hash).trim();
+      }
+      if (key && process.env[key] === undefined) {
+        process.env[key] = value;
+        applied += 1;
+      }
+    }
+    return applied;
+  } catch {
+    return 0;
+  }
+}
+
 async function getDatabaseClient() {
+  loadRootEnvFile();
+
   const rootDir = process.cwd();
   const dbUrl = process.env.DATABASE_URL || "";
-  const isPostgres = dbUrl.startsWith("postgresql://") || dbUrl.startsWith("postgres://");
+  const isPostgres =
+    (dbUrl.startsWith("postgresql://") || dbUrl.startsWith("postgres://")) &&
+    process.env.USE_SQLITE !== "true";
+  const displayUrl = dbUrl.replace(/:[^:@]*@/, ":***@");
 
   if (isPostgres) {
     try {
       const { PrismaClient } = await import("@prisma/client");
       const client = new PrismaClient();
       await client.$connect();
-      console.log("📡  Connected to PostgreSQL database:", dbUrl.replace(/:[^:@]*@/, ":***@"));
+      console.log("📡  Connected to PostgreSQL database:", displayUrl);
       return { client, isSqlite: false };
     } catch {
-      console.log("⚠️  Could not connect to PostgreSQL daemon on localhost:5432.");
+      console.log("⚠️  Could not connect to PostgreSQL ('" + displayUrl + "').");
       console.log("🔄  Falling back to Local SQLite database...");
     }
   }
@@ -274,6 +324,22 @@ async function seed() {
         verified: true,
         description: "Heavy-duty 5-ply export quality corrugated carton box manufacturer with multi-color printing.",
       },
+      {
+        // Required by the seeded quotation `quo-203` (quotations.seller_business_id
+        // foreign key). Also closes the Ludhiana supplier gap referenced by
+        // docs/ARCHITECTURE.md ("Business Profiles: ... Ludhiana ...").
+        id: "biz-ludhiana-steel-traders",
+        name: "Ludhiana Steel Traders",
+        initials: "LS",
+        area: "Ludhiana, Punjab",
+        type: "Distributor",
+        rating: "4.2",
+        reviews: 63,
+        response: "85%",
+        year: 2012,
+        verified: false,
+        description: "MS/SS steel bars, plates and industrial fastener distribution with same-day Punjab dispatch.",
+      },
     ];
 
     // Dedup by id
@@ -445,8 +511,36 @@ async function seed() {
     // 6. SEED BUY REQUIREMENTS (RFQS) & QUOTATIONS
     // ----------------------------------------------------
     console.log("📑  Seeding RFQ Buy Requirements and Seller Quotations...");
+
+    /**
+     * DB contract note: the Prisma RFQStatus enum is the API contract set
+     * (OPEN | QUOTED | CLOSED | CANCELLED). The in-memory demo store adds a
+     * two-sided lifecycle tier "ACCEPTED" that documents award state in the
+     * preview dashboards; at the persistence layer that tier collapses into
+     * QUOTED and the authoritative award lives on quotations.status (ACCEPTED).
+     * Revisit (add RFQStatus.ACCEPTED + migration) during the Phase-1.5
+     * table-backed RFQ/quote cutover when write paths move off the demo store.
+     */
+    const RFQ_DB_STATUS: Record<string, "OPEN" | "QUOTED" | "CLOSED" | "CANCELLED"> = {
+      OPEN: "OPEN",
+      QUOTED: "QUOTED",
+      ACCEPTED: "QUOTED",
+      CLOSED: "CLOSED",
+      CANCELLED: "CANCELLED",
+    };
+
+    const QUOTE_DB_STATUS: Record<string, "PENDING" | "ACCEPTED" | "REJECTED" | "EXPIRED"> = {
+      PENDING: "PENDING",
+      ACCEPTED: "ACCEPTED",
+      REJECTED: "REJECTED",
+      EXPIRED: "EXPIRED",
+    };
+
     for (const rfq of IN_MEMORY_RFQS) {
       const categoryId = categoryMap.get(rfq.categorySlug) || categoryMap.get("cat-machinery") || "";
+      // Only quotations for THIS requirement are created below — count them so
+      // buy_requirements.quotes_count is relational-truthful in the database.
+      const matchingQuotes = IN_MEMORY_QUOTATIONS.filter((q) => q.requirementId === rfq.id);
 
       const createdRfq = await prisma.buyRequirement.create({
         data: {
@@ -460,14 +554,13 @@ async function seed() {
           targetBudget: rfq.targetBudget,
           expectedDeliveryDate: new Date("2026-11-20T00:00:00Z"),
           deliveryPincode: rfq.deliveryPincode,
-          status: "OPEN",
-          quotesCount: 1,
+          status: RFQ_DB_STATUS[rfq.status] ?? "OPEN",
+          quotesCount: matchingQuotes.length,
         },
       });
 
       // Find matching quotation
-      const quote = IN_MEMORY_QUOTATIONS.find((q) => q.requirementId === rfq.id);
-      if (quote) {
+      for (const quote of matchingQuotes) {
         await prisma.quotation.create({
           data: {
             id: quote.id,
@@ -478,7 +571,7 @@ async function seed() {
             totalAmount: quote.totalAmount,
             validUntil: new Date(quote.validUntil),
             terms: quote.terms,
-            status: "PENDING",
+            status: QUOTE_DB_STATUS[quote.status] ?? "PENDING",
           },
         });
       }

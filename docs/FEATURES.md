@@ -1,6 +1,6 @@
 # FEATURES & CHANGE DOCUMENTATION — MERCHANT OF INDIA
 
-**Document Version:** 1.0
+**Document Version:** 1.1
 **Maintained by:** Agent A0 (Project Orchestrator & Technical Lead)
 **Last Updated:** 22 October 2026
 **Status Reference:** Every feature listed here is implemented, regression-audited and committed. The Fixes & Hardening Log records defects that were found and closed.
@@ -83,13 +83,15 @@ Merchant of India is a nationwide **B2B + B2C marketplace** that connects Indian
 
 | # | Feature | Where | Details |
 | :--- | :--- | :--- | :--- |
-| F-28 | Dual database workflow | `prisma/schema.prisma`, `src/lib/db.ts`, `scripts/setup-local-db.ts` | Production PostgreSQL schema (14 models, 8 enums, FK constraints, cascade deletes, indexes) deployed via `prisma migrate deploy`; zero-dependency SQLite fallback (`npm run db:local:setup`) with auto adapter detection |
-| F-29 | Master seeder | `prisma/seed.ts` | 13 users, verified & pending suppliers, 24 hierarchical categories, 14 listings, live RFQ + 18%-GST quotations, audit logs, pan-India location data; auto-detects active adapter |
+| F-28 | Dual database workflow | `prisma/schema.prisma`, `src/lib/db.ts`, `scripts/setup-local-db.ts` | Production PostgreSQL schema (14 models, 8 enums, FK constraints, cascade deletes, indexes) deployed via `prisma migrate deploy` (incl. the FTS migration below); zero-dependency SQLite fallback (`npm run db:local:setup`) with auto adapter detection; explicit `DATA_ADAPTER=postgres\|local-fallback` override documented in `.env.example` |
+| F-29 | Master seeder | `prisma/seed.ts` | **14 users**, verified & pending suppliers (12 businesses incl. the Ludhiana distributor), 24 hierarchical categories, 14 listings, 2 RFQs with 4 18%-GST quotations, audit logs, pan-India location data; loads `.env` itself (tsx does not), honors `USE_SQLITE=true`, wipes child→parent records first — completes 100% on BOTH adapters |
 | F-30 | Pricing & subscription tiers (display) | `src/app/pricing/page.tsx` | Starter ₹0 / Growth ₹1,499 / Enterprise ₹4,999 tiers with transparent verification-independence messaging; Razorpay activation pending Phase 6 |
-| F-31 | Regression suite | `tests/unit/suite.test.ts` | **10 blocks, 100% green**: OTP generation/validation, HMAC signing, cookie tamper-detection, A9 redirect engine, RFQ store + GST math, Phase-4 quotation engine (REST contracts via real `NextRequest`, ownership gates, lifecycle), A1 seeder integrity, A7 verification lifecycle, Phase-5 notifications/SSE contract |
+| F-31 | Regression suite | `tests/unit/suite.test.ts` | **14 blocks, 100% green**: OTP generation/validation, HMAC signing, cookie tamper-detection, A9 redirect engine, RFQ store + GST math, Phase-4 quotation engine (REST contracts via real `NextRequest`, ownership gates, lifecycle), A1 seeder integrity, adapter detection + `DATA_ADAPTER` override, catalog read cutover sources, shielding contract `/api/listings`, categories contract, A7 verification lifecycle, Phase-5 notifications/SSE contract |
 | F-32 | CI pipeline | `.github/workflows/ci.yml` | GitHub Actions on push/PR: install → Prisma generate → ESLint → unit tests → production build (Turbopack, 52 routes) |
 | F-33 | Light/Dark mode | `src/components/preview/PreviewHeader.tsx`, `src/app/layout.tsx` | Sun/moon toggle in desktop + mobile drawer, `data-theme` switching, `localStorage` persistence, anti-FOUC init script with `suppressHydrationWarning` |
 | F-34 | SEO migration engine (module) | `src/modules/migration/importer.ts` | WordPress URL → Next.js route resolution and 301 mapping logic, covered by unit tests; admin utility + `next.config` redirects land in Phase 7 |
+| F-35 | Live PostgreSQL adapter & catalog read cutover | `src/modules/listings/catalog-reads.ts`, `src/app/api/categories/route.ts`, `src/app/api/listings/**` | On the `postgres` adapter the three read APIs serve seeded database rows (joined to business + category + owning contact) with `meta.dataAdapter: "database"`; on `local-fallback` they preserve the historical in-memory preview catalog verbatim; any DB failure degrades gracefully to the static sources instead of 500-ing. Contact shielding unchanged (Blueprint rule #6) |
+| F-36 | In-database full-text search | `prisma/migrations/20261022120000_fts/migration.sql` | PostgreSQL-only weighted tsvector GIN index on listings (title 'A' + description 'B'), GIN on category name/description and business names, plus a `serviceAreas` array index; verified serving tsquery matches (solar rooftop / fasteners). SQLite environments never replay migration files — the designed guard |
 
 ---
 
@@ -127,6 +129,13 @@ Test code assigned into readonly `process.env.NODE_ENV`, breaking typecheck. Rep
 ### F-fix-10 · Silent failure on seller bid submission (F-003 — Low)
 The `/rfq/leads` bid form ignored non-200 API responses (e.g. `409 DUPLICATE_QUOTATION` showed nothing). **Fix:** error codes are mapped to visible toasts (preview.css toast system) with handling for malformed JSON and network failures; success path unchanged.
 
+### F-fix-11 · Seeder FK violation — quotations referencing unseeded seller businesses (P2003, Both adapters)
+`npm run db:seed` crashed with `P2003` while creating quotation `quo-202`. **Root cause (two layers):**
+1. `tsx prisma/seed.ts` never loaded `.env` (only the Prisma CLI does), so `DATABASE_URL` was unset and the seeder silently took the SQLite bundle path instead of PostgreSQL.
+2. The FK itself: seeded quotations referenced seller businesses that were never seeded — `biz-southline-engineering` (correct real id is `southline-engineering` from `PREVIEW_SUPPLIERS`) and `biz-ludhiana-steel-traders` (not in any supplier pool). A stale `dev.db` from a previous crash exposed the error mid-run.
+
+**Fix:** dependency-free `.env` loader in the seeder (set-if-unset, quote-aware) with `USE_SQLITE=true` as an explicit SQLite selector; demo quotation rows now reference real seeded business ids; Ludhiana Steel Traders added to the seeded supplier set (closing the ARCHITECTURE.md Ludhiana gap). Seeder now runs 100% on PostgreSQL (14 users / 12 businesses / 24 categories / 14 listings / 2 RFQs / 4 quotes, zero orphans) and on SQLite. `buy_requirements.quotesCount` is now computed from the quotes actually persisted per requirement, and quotation statuses persist from the demo store instead of a hardcoded `PENDING`.
+
 ---
 
 ## 4. API Surface (implemented)
@@ -155,11 +164,11 @@ All responses use the shared `ApiResponse<T>` envelope (`success/data/error/meta
 
 Every shipped feature must pass the three-gate audit before merge:
 
-1. **Tests:** `npx tsx tests/unit/suite.test.ts` → 10/10 blocks green
+1. **Tests:** `npx tsx tests/unit/suite.test.ts` → all 14 blocks green
 2. **Lint:** `npm run lint` → 0 errors, 0 warnings
 3. **Build:** `npm run build` → clean compile (Next 16.4.2 Turbopack, 52 routes)
 
-Latest full audit verdict: **all gates PASS, regression-clean**.
+Latest full audit verdict: **all gates PASS, regression-clean** — including the live PostgreSQL smoke (`DATA_ADAPTER=postgres npx next start` serving seeded rows on `/api/categories`, `/api/listings`, `/api/listings/[id]`) and SQLite-fallback parity.
 
 ---
 
@@ -169,13 +178,16 @@ Latest full audit verdict: **all gates PASS, regression-clean**.
 npm install
 npm run db:local:setup   # optional: initialize SQLite fallback dev.db
 npm run dev              # http://localhost:3000
-npm test                 # 10-block regression suite
+npm test                 # regression suite (14 blocks)
 npm run lint             # ESLint
 npm run build            # production build
-npm run db:seed          # hydrate catalog/users/RFQs (adapter-aware)
+npm run db:seed          # hydrate the LIVE PostgreSQL database (default)
+USE_SQLITE=true npm run db:seed   # hydrate the offline SQLite bundle instead
 ```
 
-**Environment variables (reserved):** `DATABASE_URL` (PostgreSQL, or `USE_SQLITE=true` for local), `AUTH_SECRET` (HMAC), `SMS_PROVIDER` / `SMS_API_KEY` / `SMS_SENDER_ID` (Phase 2). No real secrets are present in the repo.
+Adapter dial: shells/environments with both a PostgreSQL URL and a SQLite bundle resolve to the bundle (preview posture). Set `DATA_ADAPTER=postgres` (or `local-fallback`) to force one — e.g. verify seeded PostgreSQL rows via `DATA_ADAPTER=postgres npx next start -p 3210` against a prod build; `meta.dataAdapter` on catalog responses reports what served your request.
+
+**Environment variables (reserved):** `DATABASE_URL` (PostgreSQL, or `USE_SQLITE=true` for local), `DATA_ADAPTER` (optional explicit adapter override), `AUTH_SECRET` (HMAC), `SMS_PROVIDER` / `SMS_API_KEY` / `SMS_SENDER_ID` (Phase 2). No real secrets are present in the repo (`.env` is gitignored; `.env.example` is the template).
 
 **Demo credentials:** any valid 10-digit phone + mock OTP `123456` (dev only).
 
@@ -185,8 +197,8 @@ npm run db:seed          # hydrate catalog/users/RFQs (adapter-aware)
 
 | Phase | Scope | Notes |
 | :--- | :--- | :--- |
+| Phase 1.5 | RFQ/quotation/messaging table-backed writes (see CHECKLIST.md) | Read paths already cutover (F-35); demo stores + demo-buyer fallback retire here, incl. the demo-only `ACCEPTED` RFQ tier vs the `RFQStatus` contract |
 | Phase 2 | Real SMS gateway (Fast2SMS/Gupshup/Twilio), OTP rate limiting, role middleware | Adapter hook already production-ready (`resolveSmsAdapter()`); middleware for `/buyer` `/seller` `/admin` protection not yet installed |
 | Phase 6 | Razorpay checkout, webhook activation, GST tax invoices | Tier display live; billing module pending |
 | Phase 7 | Admin migration utility, `next.config` 301 redirects, JSON-LD schemas | Redirect/URL engine module + tests shipped (F-34); wiring pending |
 | Phase 8 | Playwright E2E, OWASP audit, PWA manifest, staging deploy | — |
-| Data cutover | Swap in-memory stores for PostgreSQL-backed routes | Dual-adapter layer (F-28) already prepared; demo-session fallback must be retired per F-fix-9 behaviour |

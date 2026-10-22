@@ -212,7 +212,10 @@ export const IN_MEMORY_QUOTATIONS: QuotationItem[] = [
   {
     id: "quo-202",
     requirementId: "rfq-101",
-    sellerBusinessId: "biz-southline-engineering",
+    // Must reference a REAL seeded business profile id (`PREVIEW_SUPPLIERS`).
+    // Quote rows are persisted into quotations.seller_business_id, so a fake id
+    // here breaks foreign-key integrity during `npm run db:seed` (P2003).
+    sellerBusinessId: "southline-engineering",
     sellerBusinessName: "Southline Engineering",
     sellerPhone: "+919841077881",
     quoteAmount: 284500,
@@ -244,7 +247,7 @@ export const IN_MEMORY_QUOTATIONS: QuotationItem[] = [
   {
     id: "quo-301",
     requirementId: "rfq-102",
-    sellerBusinessId: "biz-southline-engineering",
+    sellerBusinessId: "southline-engineering",
     sellerBusinessName: "Southline Engineering",
     sellerPhone: "+919841077881",
     quoteAmount: 37288,

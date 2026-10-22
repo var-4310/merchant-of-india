@@ -551,6 +551,115 @@ async function runTestSuite() {
   assert.ok(quoteCount >= 1, "Database must contain seeded quotation");
   await prisma.$disconnect();
 
+  // 8b. Phase-1 cutover — adapter detection & explicit DATA_ADAPTER override
+  console.log("[TEST 8b] Testing A1 adapter detection & explicit DATA_ADAPTER override...");
+  const dbModule = await import("../../src/lib/db");
+  RUNTIME_ENV.DATA_ADAPTER = "postgres";
+  try {
+    assert.strictEqual(dbModule.getActiveDataAdapter(), "postgres", "DATA_ADAPTER=postgres must force the postgres adapter");
+  } finally {
+    RUNTIME_ENV.DATA_ADAPTER = "local-fallback";
+  }
+  assert.strictEqual(
+    dbModule.getActiveDataAdapter(),
+    "local-fallback",
+    "DATA_ADAPTER=local-fallback must force the SQLite/preview adapter"
+  );
+  delete RUNTIME_ENV.DATA_ADAPTER;
+  // Default resolution (no override) is a valid adapter mode in any environment.
+  assert.ok(
+    ["local-fallback", "postgres"].includes(dbModule.getActiveDataAdapter()),
+    "No-override resolution must fall back to the default precedence chain"
+  );
+
+  // 8c. Phase-1 cutover — catalog read services (DB vs preview sources)
+  console.log("[TEST 8c] Testing Phase-1 catalog read cutover (listings/categories read services)...");
+  const catalogReads = await import("../../src/modules/listings/catalog-reads");
+
+  // Default adapter posture first, BEFORE any env mutation.
+  const defaultAdapter = dbModule.getActiveDataAdapter();
+  const defaultCategories = await catalogReads.listCatalogCategories();
+  const defaultListings = await catalogReads.listCatalogListings();
+  if (defaultAdapter === "local-fallback") {
+    assert.strictEqual(defaultCategories.source, "preview", "local-fallback adapter must serve the static preview taxonomy");
+    assert.strictEqual(defaultListings.source, "preview", "local-fallback adapter must serve the static preview catalog");
+  }
+  assert.ok(defaultCategories.categories.length >= 4, "Category tree must expose top-level nodes in any mode");
+  assert.ok(
+    defaultCategories.categories.every((c) => Array.isArray(c.subcategories)),
+    "Category nodes must carry subcategory arrays"
+  );
+  assert.ok(defaultListings.listings.length >= 10, "Catalog read service must return the merged catalog in any mode");
+
+  const detailHit = await catalogReads.findCatalogListing("lst-fasteners-01");
+  assert.ok(detailHit.listing, "Known static id must resolve through the read service");
+  assert.strictEqual(detailHit.listing!.businessId, "biz-bharat-fasteners");
+  assert.ok(detailHit.listing!.sellerContact && detailHit.listing!.sellerContact.phone, "Read service row keeps server-side contact detail for route-level shielding");
+
+  // Explicit postgres override: reads must SUCCEED (live adapter or graceful
+  // preview degradation) and never crash the public API surface.
+  RUNTIME_ENV.DATA_ADAPTER = "postgres";
+  try {
+    const forcedListings = await catalogReads.listCatalogListings();
+    assert.ok(
+      forcedListings.source === "database" || forcedListings.source === "preview",
+      "Forced postgres read must report a valid source"
+    );
+    assert.ok(forcedListings.listings.length >= 10, "Forced postgres read must still return the catalog");
+    const sample = forcedListings.listings[0];
+    for (const field of ["id", "title", "type", "categorySlug", "businessName", "description"] as const) {
+      assert.ok((sample as unknown as Record<string, unknown>)[field], `DB/preview row must expose ${field}`);
+    }
+    const forcedCategories = await catalogReads.listCatalogCategories();
+    assert.ok(
+      forcedCategories.source === "database" || forcedCategories.source === "preview",
+      "Forced postgres categories read must report a valid source"
+    );
+    assert.ok(forcedCategories.categories.length >= 4, "Forced postgres categories read must still return nodes");
+  } finally {
+    delete RUNTIME_ENV.DATA_ADAPTER;
+  }
+
+  // 8d. Phase-1 cutover — /api/listings route keeps its shielding contract in both modes
+  console.log("[TEST 8d] Testing /api/listings route contact-shielding post-cutover...");
+  const listingsRoute = await import("../../src/app/api/listings/route");
+  const anonRouteRes = await listingsRoute.GET(new NextRequest("http://localhost:3000/api/listings"));
+  const anonRouteJson = await anonRouteRes.json();
+  assert.strictEqual(anonRouteJson.success, true);
+  assert.ok(anonRouteJson.meta.dataAdapter === "preview" || anonRouteJson.meta.dataAdapter === "database", "meta.dataAdapter must report the source of truth");
+  assert.ok(anonRouteJson.data.length >= 10, "Route must return the merged catalog");
+  for (const row of anonRouteJson.data) {
+    assert.strictEqual(row.contactShielded, true, "Anonymous callers must receive shielded rows");
+    assert.ok(!("sellerContact" in row), "sellerContact must be stripped for anonymous callers");
+    assert.strictEqual(row.maskedPhone, "+91 98••• •••••", "Anonymous rows must carry the masked phone form");
+  }
+  const authedRouteRes = await listingsRoute.GET(
+    new NextRequest("http://localhost:3000/api/listings", {
+      headers: { cookie: ownerCookie() },
+    })
+  );
+  const authedRouteJson = await authedRouteRes.json();
+  assert.strictEqual(authedRouteJson.meta.isAuthenticated, true, "Authed rows report isAuthenticated");
+  assert.ok(
+    authedRouteJson.data.some((row: { contactShielded: boolean }) => row.contactShielded === false),
+    "Authed rows must unlock contact shielding"
+  );
+
+  // 8e. Phase-1 cutover — /api/categories DB shape contract for onboarding consumers
+  console.log("[TEST 8e] Testing /api/categories route response post-cutover...");
+  const categoriesRoute = await import("../../src/app/api/categories/route");
+  const categoriesRes = await categoriesRoute.GET();
+  const categoriesJson = await categoriesRes.json();
+  assert.strictEqual(categoriesJson.success, true);
+  assert.ok(Array.isArray(categoriesJson.data) && categoriesJson.data.length >= 4, "Categories route must list top-level nodes");
+  assert.ok(
+    categoriesJson.data.every(
+      (c: { id: string; name: string; slug: string; type: string; subcategories?: unknown[] }) =>
+        c.id && c.name && c.slug && ["PRODUCT", "SERVICE", "BOTH"].includes(c.type)
+    ),
+    "Every category node exposes the onboarding CategoryOption contract fields"
+  );
+
   // 8. Test A7 Admin Moderation, Verification & Audit Logs
   console.log("[TEST 9/9] Testing A7 Admin Verification & Audit Logging...");
   const { ADMIN_VERIFICATIONS, ADMIN_AUDIT_LOGS } = await import("../../src/data/adminStore");
