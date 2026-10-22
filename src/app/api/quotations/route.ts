@@ -4,12 +4,56 @@ import {
   IN_MEMORY_RFQS,
   computeQuotationTotals,
   transitionQuotationStatus,
+  BuyRequirementItem,
   QuotationItem,
   QuotationStatus,
 } from "@/data/rfq/store";
 import { PREVIEW_SUPPLIERS } from "@/data/previewCatalog";
-import { verifySessionToken } from "@/lib/auth/session";
+import type { SessionUser } from "@/lib/auth/session";
+import { maskSellerContact, resolveDemoSession } from "@/lib/auth/demo-session";
 
+type QuotationPayload = QuotationItem & { contactShielded: boolean };
+
+/**
+ * [F-001] Browser-safe quotation payload per docs/API_CONTRACTS.md §2.5.
+ * Seller contact details (phone today; email when the schema grows one) travel
+ * only when the resolved session is authorized to see them:
+ *   - the buyer who owns the parent RFQ,
+ *   - the seller business that submitted the bid (own quotation),
+ *   - an ADMIN/STAFF platform session (may see all).
+ * Every other requester receives fully usable commercial comparison data
+ * (amounts, GST breakdown, terms, supplier business name) with the private
+ * seller contact masked to the project-wide shield form "+91 98••• •••••".
+ */
+function buildQuotationPayload(
+  quote: QuotationItem,
+  rfqIndex: ReadonlyMap<string, BuyRequirementItem>,
+  sessionUser: SessionUser | null
+): QuotationPayload {
+  if (!sessionUser) {
+    return { ...quote, sellerPhone: maskSellerContact(quote.sellerPhone), contactShielded: true };
+  }
+  if (sessionUser.role === "ADMIN" || sessionUser.role === "STAFF") {
+    return { ...quote, contactShielded: false };
+  }
+  // The quoting business may inspect the contact details of its own bid.
+  if (sessionUser.businessId && sessionUser.businessId === quote.sellerBusinessId) {
+    return { ...quote, contactShielded: false };
+  }
+  // Only the buyer who owns the parent RFQ unlocks direct contact details.
+  const parentRfq = rfqIndex.get(quote.requirementId);
+  if (parentRfq && parentRfq.buyerId === sessionUser.id) {
+    return { ...quote, contactShielded: false };
+  }
+  return { ...quote, sellerPhone: maskSellerContact(quote.sellerPhone), contactShielded: true };
+}
+
+/**
+ * [F-001] Contact-shielded quotation feed. The session is read from the HMAC
+ * `mo_session` cookie (or the demo-preview buyer while the in-memory store is
+ * the active adapter — see src/lib/auth/demo-session.ts), and each row is
+ * masked or unmasked per the rules in buildQuotationPayload().
+ */
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const requirementId = searchParams.get("requirementId");
@@ -23,14 +67,19 @@ export async function GET(request: NextRequest) {
     quotes = quotes.filter((q) => q.status === status);
   }
 
+  const { user: sessionUser } = resolveDemoSession(request);
+  const rfqIndex = new Map(IN_MEMORY_RFQS.map((rfq) => [rfq.id, rfq]));
+  const data = quotes.map((q) => buildQuotationPayload(q, rfqIndex, sessionUser));
+
   return NextResponse.json({
     success: true,
-    data: quotes,
+    data,
     meta: {
       total: IN_MEMORY_QUOTATIONS.length,
       pending: IN_MEMORY_QUOTATIONS.filter((q) => q.status === "PENDING").length,
       accepted: IN_MEMORY_QUOTATIONS.filter((q) => q.status === "ACCEPTED").length,
       rejected: IN_MEMORY_QUOTATIONS.filter((q) => q.status === "REJECTED").length,
+      contactShieldedCount: data.filter((q) => q.contactShielded).length,
       timestamp: new Date().toISOString(),
     },
   });
@@ -142,8 +191,21 @@ export async function POST(request: NextRequest) {
 
 /**
  * Buyer decision endpoint: PENDING -> ACCEPTED | REJECTED, persisted in the store.
- * Ownership: when a buyer session cookie is present, only the requirement owner may
- * act; preview/guest sessions are allowed to drive the demo matrix.
+ *
+ * [F-002] Session ownership gate (checked after request-shape validation and
+ * before any state mutation).
+ * - A real `mo_session` cookie is resolved via HMAC verification; the session's
+ *   buyer must own the parent RFQ (ADMIN/STAFF may always act). A wrong-owner
+ *   session is refused with 403 FORBIDDEN in every environment — a demo
+ *   identity is never substituted for a real, non-owning session.
+ * - Demo/preview affordance: while the lightweight in-memory quotation store is
+ *   the ACTIVE data adapter (local offline SQLite bundle resolved by
+ *   src/lib/db.ts → getActiveDataAdapter() === "local-fallback") and the
+ *   runtime is not production, a cookie-less requester is resolved as the
+ *   designated demo buyer (seed user `usr_buyer_delhi`) by
+ *   resolveDemoSession(), so the preview matrix keeps working without an
+ *   account. When a real PostgreSQL adapter is live this fallback deactivates
+ *   cleanly and cookie-less requests receive 401 UNAUTHORIZED.
  */
 export async function PATCH(request: NextRequest) {
   try {
@@ -167,6 +229,15 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
+    // [F-002] Authentication gate BEFORE any state mutation.
+    const { user: sessionUser } = resolveDemoSession(request);
+    if (!sessionUser) {
+      return NextResponse.json(
+        { success: false, error: { code: "UNAUTHORIZED", message: "Sign in to act on quotations" } },
+        { status: 401 }
+      );
+    }
+
     const quote = IN_MEMORY_QUOTATIONS.find((q) => q.id === quotationId);
     if (!quote) {
       return NextResponse.json(
@@ -177,11 +248,14 @@ export async function PATCH(request: NextRequest) {
 
     // Ownership / authorization check on the RFQ this quote answers.
     const rfq = IN_MEMORY_RFQS.find((r) => r.id === quote.requirementId);
-    const sessionUser = (() => {
-      const token = request.cookies.get("mo_session")?.value;
-      return token ? verifySessionToken(token) : null;
-    })();
-    if (sessionUser && rfq && sessionUser.id !== rfq.buyerId) {
+    if (!rfq) {
+      return NextResponse.json(
+        { success: false, error: { code: "NOT_FOUND", message: "Parent requirement not found" } },
+        { status: 404 }
+      );
+    }
+    const isPlatformPrivileged = sessionUser.role === "ADMIN" || sessionUser.role === "STAFF";
+    if (!isPlatformPrivileged && sessionUser.id !== rfq.buyerId) {
       return NextResponse.json(
         { success: false, error: { code: "FORBIDDEN", message: "Only the requirement owner can act on this quotation" } },
         { status: 403 }

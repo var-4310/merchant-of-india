@@ -1,12 +1,13 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { Card } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { FileText, MapPin, Send, CheckCircle2, Calculator, IndianRupee } from "lucide-react";
+import { SvgIcon } from "@/components/preview/SvgIcon";
 
 interface RFQ {
   id: string;
@@ -22,6 +23,30 @@ interface RFQ {
   createdAt: string;
 }
 
+type ToastState = { message: string; tone: "success" | "error" } | null;
+
+/**
+ * [F-003] Buyer-readable feedback for failed quotation submissions, reusing the
+ * toast pattern (preview.css `.toast-wrap` / `.toast`) proven on /buyer/quotes
+ * for accept/reject failures, so HTTP failures no longer disappear silently.
+ */
+function describeBidError(code?: string, serverMessage?: string): string {
+  switch (code) {
+    case "DUPLICATE_QUOTATION":
+      return "A pending quotation from your business already exists for this requirement.";
+    case "RFQ_NOT_ACTIVE":
+      return "This requirement has closed and is no longer accepting new quotations.";
+    case "VALIDATION_ERROR":
+      return serverMessage || "Missing bid details — check the amount and terms, then submit again.";
+    case "NOT_FOUND":
+      return "This buyer requirement is no longer available.";
+    case "SERVER_ERROR":
+      return "The server could not register your quotation. Please retry shortly.";
+    default:
+      return serverMessage || "Could not submit the quotation. Please try again.";
+  }
+}
+
 export default function BuyerLeadsPage() {
   const [rfqs, setRfqs] = useState<RFQ[]>([]);
   const [activeRfqId, setActiveRfqId] = useState<string | null>(null);
@@ -30,6 +55,8 @@ export default function BuyerLeadsPage() {
   const [terms, setTerms] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [quoteSuccess, setQuoteSuccess] = useState(false);
+  const [toast, setToast] = useState<ToastState>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     fetch("/api/rfq")
@@ -38,6 +65,19 @@ export default function BuyerLeadsPage() {
         if (d.success) setRfqs(d.data);
       });
   }, []);
+
+  // Toast lifecycle identical to /buyer/quotes so both dashboards behave alike.
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, []);
+
+  function showToast(message: string, tone: "success" | "error") {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast({ message, tone });
+    toastTimer.current = setTimeout(() => setToast(null), 3500);
+  }
 
   // Compute live GST calculation
   const baseNum = Number(quoteAmount) || 0;
@@ -59,8 +99,8 @@ export default function BuyerLeadsPage() {
           terms: terms || "Payment 50% advance, delivery within 7 working days.",
         }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         setQuoteSuccess(true);
         // Refresh RFQs to reflect new quotesCount
         fetch("/api/rfq")
@@ -74,7 +114,13 @@ export default function BuyerLeadsPage() {
           setQuoteAmount("");
           setTerms("");
         }, 1500);
+      } else {
+        // [F-003] Surface rejected/failed submissions (409/400/server errors)
+        // instead of failing silently, mirroring /buyer/quotes error toasts.
+        showToast(describeBidError(data?.error?.code, data?.error?.message), "error");
       }
+    } catch {
+      showToast("Network error while submitting the quotation.", "error");
     } finally {
       setSubmitting(false);
     }
@@ -240,6 +286,15 @@ export default function BuyerLeadsPage() {
           </Card>
         ))}
       </div>
+
+      {toast ? (
+        <div className="toast-wrap" role="status">
+          <div className="toast">
+            <SvgIcon name={toast.tone === "success" ? "verified" : "alert"} size="sm" />
+            <span style={toast.tone === "error" ? { color: "#ffd3d3" } : undefined}>{toast.message}</span>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

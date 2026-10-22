@@ -2,6 +2,11 @@ import assert from "node:assert";
 import { NextRequest } from "next/server";
 import { generateAndSendOtp, verifyOtpCode } from "../../src/lib/auth/otp";
 import { createSessionToken, verifySessionToken } from "../../src/lib/auth/session";
+import {
+  DEMO_PREVIEW_BUYER_ID,
+  maskSellerContact,
+  resolveDemoSession,
+} from "../../src/lib/auth/demo-session";
 import { runWordPressMigration } from "../../src/modules/migration/importer";
 import {
   IN_MEMORY_QUOTATIONS,
@@ -56,6 +61,58 @@ function attackerCookie(): string {
     role: "BUYER",
   });
   return `mo_session=${token}`;
+}
+
+/** ADMIN platform session — may always see all quotation contacts. */
+function adminCookie(): string {
+  const token = createSessionToken({
+    id: "usr_admin_master",
+    phoneNumber: "+919800000001",
+    fullName: "Platform Administrator",
+    role: "ADMIN",
+  });
+  return `mo_session=${token}`;
+}
+
+/** SELLER session bound to Bharat Fasteners — the business behind seed quote quo-201. */
+function sellerSelfCookie(): string {
+  const token = createSessionToken({
+    id: "usr_seller_bharat",
+    phoneNumber: "+919814012345",
+    fullName: "Bharat Fasteners Seller",
+    role: "SELLER",
+    businessId: "biz-bharat-fasteners",
+  });
+  return `mo_session=${token}`;
+}
+
+function routeGetRequest(cookie?: string): NextRequest {
+  return new NextRequest("http://localhost:3000/api/quotations", {
+    ...(cookie ? { headers: { cookie } } : {}),
+  });
+}
+
+/** Browser-safe shape of a GET quotation row produced by the route (mask + shield flag). */
+interface QuotationPayloadRow {
+  id: string;
+  sellerPhone: string;
+  sellerBusinessName: string;
+  quoteAmount: number;
+  gstAmount: number;
+  totalAmount: number;
+  contactShielded: boolean;
+}
+
+/** Compile-safe mutable view of process.env (NODE_ENV is readonly in Next typings). */
+const RUNTIME_ENV = process.env as Record<string, string | undefined>;
+
+/** Restores NODE_ENV without stringifying `undefined` into the env map. */
+function restoreNodeEnv(previous: string | undefined) {
+  if (previous === undefined) {
+    delete RUNTIME_ENV.NODE_ENV;
+  } else {
+    RUNTIME_ENV.NODE_ENV = previous;
+  }
 }
 
 async function runTestSuite() {
@@ -351,10 +408,131 @@ async function runTestSuite() {
     assert.strictEqual(duplicate.status, 409, "Duplicate active bid from the same business must be blocked");
     assert.strictEqual((await duplicate.json()).error.code, "DUPLICATE_QUOTATION");
 
-    // Action alias forms over the PATCH route: accept via action word
+    // Action alias forms over the PATCH route: accept via action word — the
+    // cookie-less requester resolves to the designated demo buyer (F-002).
     const acceptViaAction = await PATCH(patchRequest({ quotationId: freshJson.data.id, action: "accept" }));
-    assert.strictEqual(acceptViaAction.status, 200, "action: accept alias must work (preview session, no cookie)");
+    assert.strictEqual(acceptViaAction.status, 200, "action: accept alias must work (demo-previewBuyer session, no cookie)");
     assert.strictEqual((await acceptViaAction.json()).data.quotation.status, "ACCEPTED", "action: accept must persist ACCEPTED status");
+  } finally {
+    restoreStores(snap);
+  }
+
+  // 6f. Phase-4 hardening F-001 — contact shielding: masked vs unmasked GET by session state
+  snap = snapshotStores();
+  try {
+    const prevNodeEnv = process.env.NODE_ENV;
+    RUNTIME_ENV.NODE_ENV = "production"; // probe a fully anonymous, demo-fallback-free runtime
+    try {
+      // Anonymous requester (no cookie): commercial comparison data stays usable,
+      // private seller contact must be masked and never leak raw.
+      const anon = await GET(routeGetRequest());
+      const anonJson = await anon.json();
+      assert.strictEqual(anonJson.success, true);
+      const anonQuote = (anonJson.data as QuotationPayloadRow[]).find((q) => q.id === "quo-201")!;
+      assert.strictEqual(anonQuote.contactShielded, true, "Anonymous GET must return a shielded payload");
+      assert.strictEqual(anonQuote.sellerPhone, "+91 98••• •••••", "Anonymous GET must carry the masked phone form");
+      assert.ok(!anonQuote.sellerPhone.includes("9814012345"), "Raw seller phone must never leak to anonymous callers");
+      assert.strictEqual(anonQuote.sellerBusinessName, "Bharat Fasteners & Alloys Ltd.", "Supplier business name must stay public");
+      assert.strictEqual(anonQuote.quoteAmount, 290000, "Base amount must stay usable without a session");
+      assert.strictEqual(anonQuote.gstAmount, 52200, "GST breakdown must stay usable without a session");
+      assert.strictEqual(anonQuote.totalAmount, 342200, "Invoice total must stay usable without a session");
+
+      // A session that owns nothing: masked too — no ownership, no contact.
+      const noRights = await GET(routeGetRequest(attackerCookie()));
+      const noRightsQuote = ((await noRights.json()).data as QuotationPayloadRow[]).find((q) => q.id === "quo-201")!;
+      assert.strictEqual(noRightsQuote.contactShielded, true, "Non-owning session must not unlock seller contact");
+      assert.ok(!noRightsQuote.sellerPhone.includes("9814012345"), "Raw phone must stay masked for non-owners");
+
+      // ADMIN platform session: may see all contact details.
+      const admin = await GET(routeGetRequest(adminCookie()));
+      const adminQuote = ((await admin.json()).data as QuotationPayloadRow[]).find((q) => q.id === "quo-201")!;
+      assert.strictEqual(adminQuote.contactShielded, false, "ADMIN session must see the full payload");
+      assert.strictEqual(adminQuote.sellerPhone, "+919814012345", "Admin sessions receive raw seller contact");
+
+      // The quoting business itself: may read contact details of its own bid only.
+      const ownBid = await GET(routeGetRequest(sellerSelfCookie()));
+      const ownRows = (await ownBid.json()).data as QuotationPayloadRow[];
+      const ownQuote = ownRows.find((q) => q.id === "quo-201")!;
+      assert.strictEqual(ownQuote.contactShielded, false, "Submitting seller may inspect its own quotation contact");
+      assert.strictEqual(ownQuote.sellerPhone, "+919814012345");
+      const foreignSellerQuote = ownRows.find((q) => q.id === "quo-202")!; // Southline's bid is not theirs
+      assert.strictEqual(foreignSellerQuote.contactShielded, true, "Other sellers' bids stay masked for a seller session");
+      assert.ok(!foreignSellerQuote.sellerPhone.includes("9841077881"), "Competing sellers' phones must stay masked");
+    } finally {
+      restoreNodeEnv(prevNodeEnv);
+    }
+
+    // Demo/preview mode: a cookie-less request resolves the demo buyer
+    // (`usr_buyer_delhi`), who legitimately owns the seeded RFQs — so the
+    // contact unlock is session-scoped ownership, not a shielding bypass.
+    const demoVisitor = await GET(routeGetRequest());
+    const demoVisitorQuote = ((await demoVisitor.json()).data as QuotationPayloadRow[]).find(
+      (q) => q.id === "quo-201"
+    )!;
+    assert.strictEqual(demoVisitorQuote.contactShielded, false, "Demo buyer identity owns rfq-101 → contact unlocked for the demo matrix");
+    assert.strictEqual(demoVisitorQuote.sellerPhone, "+919814012345", "Demo buyer receives raw contact for OWNED RFQs only");
+
+    // Authenticated requirement owner: full payload incl. raw contact.
+    const owner = await GET(routeGetRequest(ownerCookie()));
+    const ownerQuote = ((await owner.json()).data as QuotationPayloadRow[]).find((q) => q.id === "quo-201")!;
+    assert.strictEqual(ownerQuote.contactShielded, false, "Owning buyer must never be shielded on their own RFQ");
+    assert.strictEqual(ownerQuote.sellerPhone, "+919814012345");
+  } finally {
+    restoreStores(snap);
+  }
+
+  // 6g. Phase-4 hardening F-002 — PATCH session gating: 401/403 paths vs demo-buyer success
+  snap = snapshotStores();
+  try {
+    // resolveDemoSession contract at unit level.
+    const anonResolution = resolveDemoSession(routeGetRequest());
+    assert.strictEqual(anonResolution.source, "demo-preview", "Cookie-less suite runtime must map to the demo identity (local adapter, non-production)");
+    assert.strictEqual(anonResolution.user?.id, DEMO_PREVIEW_BUYER_ID, "Demo fallback must resolve the usr_buyer_delhi seed buyer");
+    const attackerResolution = resolveDemoSession(routeGetRequest(attackerCookie()));
+    assert.strictEqual(attackerResolution.source, "session-cookie", "A real cookie must never be swapped for the demo identity");
+    assert.notStrictEqual(attackerResolution.user?.id, DEMO_PREVIEW_BUYER_ID, "Wrong-owner cookies must never escalate to the demo buyer");
+
+    // maskSellerContact formatting contract (F-001).
+    assert.strictEqual(maskSellerContact("+919814012345"), "+91 98••• •••••");
+    assert.strictEqual(maskSellerContact("+91 98140 12345"), "+91 98••• •••••");
+    assert.strictEqual(maskSellerContact("+91-Seller"), "+91 98••• •••••");
+    assert.strictEqual(maskSellerContact(), "+91 98••• •••••");
+
+    const prevNodeEnv = process.env.NODE_ENV;
+    RUNTIME_ENV.NODE_ENV = "production"; // probe: demo fallback deactivated (postgres/production posture)
+    try {
+      // No session at all → 401, and nothing mutates.
+      const prodAnonPatch = await PATCH(patchRequest({ quotationId: "quo-201", status: "ACCEPTED" }));
+      assert.strictEqual(prodAnonPatch.status, 401, "Cookie-less PATCH must be 401 once the demo fallback is inactive");
+      assert.strictEqual((await prodAnonPatch.json()).error.code, "UNAUTHORIZED");
+      assert.strictEqual(
+        IN_MEMORY_QUOTATIONS.find((q) => q.id === "quo-201")!.status,
+        "PENDING",
+        "401 must not mutate the quotation"
+      );
+
+      // Wrong-owner session → 403 in EVERY mode; the demo fallback never
+      // substitutes for a real, non-owning session.
+      const prodWrongOwner = await PATCH(patchRequest({ quotationId: "quo-201", status: "ACCEPTED" }, attackerCookie()));
+      assert.strictEqual(prodWrongOwner.status, 403, "Wrong-owner session must stay 403 even when a demo fallback would be available");
+      assert.strictEqual((await prodWrongOwner.json()).error.code, "FORBIDDEN");
+      assert.strictEqual(
+        IN_MEMORY_QUOTATIONS.find((q) => q.id === "quo-201")!.status,
+        "PENDING",
+        "403 must not mutate the quotation"
+      );
+    } finally {
+      restoreNodeEnv(prevNodeEnv);
+    }
+
+    // Demo mode: cookie-less requester acts as the demo buyer (usr_buyer_delhi
+    // owns rfq-101) → the decision succeeds and persists.
+    const demoDecision = await PATCH(patchRequest({ quotationId: "quo-201", status: "ACCEPTED" }));
+    assert.strictEqual(demoDecision.status, 200, "Cookie-less preview decisions must succeed as the demo buyer");
+    const demoJson = await demoDecision.json();
+    assert.strictEqual(demoJson.success, true);
+    assert.strictEqual(demoJson.data.quotation.status, "ACCEPTED");
+    assert.strictEqual(demoJson.data.requirement.status, "ACCEPTED");
   } finally {
     restoreStores(snap);
   }
