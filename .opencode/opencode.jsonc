@@ -1,0 +1,10 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Project-scoped configuration for Merchant of India
+  // Agents defined in .opencode/agents/ are strictly local to this project directory
+  "instructions": [
+    "docs/ARCHITECTURE.md",
+    "docs/API_CONTRACTS.md",
+    "docs/AGENT_REGISTRY.md"
+  ]
+}
