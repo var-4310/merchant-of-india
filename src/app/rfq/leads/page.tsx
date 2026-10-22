@@ -6,7 +6,7 @@ import { Card } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
-import { FileText, MapPin, Send, CheckCircle2 } from "lucide-react";
+import { FileText, MapPin, Send, CheckCircle2, Calculator, IndianRupee } from "lucide-react";
 
 interface RFQ {
   id: string;
@@ -26,6 +26,7 @@ export default function BuyerLeadsPage() {
   const [rfqs, setRfqs] = useState<RFQ[]>([]);
   const [activeRfqId, setActiveRfqId] = useState<string | null>(null);
   const [quoteAmount, setQuoteAmount] = useState("");
+  const [gstRate, setGstRate] = useState<number>(18);
   const [terms, setTerms] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [quoteSuccess, setQuoteSuccess] = useState(false);
@@ -38,6 +39,11 @@ export default function BuyerLeadsPage() {
       });
   }, []);
 
+  // Compute live GST calculation
+  const baseNum = Number(quoteAmount) || 0;
+  const gstNum = (baseNum * gstRate) / 100;
+  const totalNum = baseNum + gstNum;
+
   async function handleSendQuote(e: React.FormEvent, rfqId: string) {
     e.preventDefault();
     setSubmitting(true);
@@ -49,12 +55,19 @@ export default function BuyerLeadsPage() {
           requirementId: rfqId,
           sellerBusinessName: "My Verified Supply Co.",
           quoteAmount: Number(quoteAmount),
+          gstRate: gstRate,
           terms: terms || "Payment 50% advance, delivery within 7 working days.",
         }),
       });
       const data = await res.json();
       if (data.success) {
         setQuoteSuccess(true);
+        // Refresh RFQs to reflect new quotesCount
+        fetch("/api/rfq")
+          .then((r) => r.json())
+          .then((d) => {
+            if (d.success) setRfqs(d.data);
+          });
         setTimeout(() => {
           setQuoteSuccess(false);
           setActiveRfqId(null);
@@ -117,26 +130,77 @@ export default function BuyerLeadsPage() {
               </div>
             </div>
 
+            {rfq.targetBudget ? (
+              <div className="flex items-center gap-1.5 text-xs text-slate-600 bg-amber-50/70 border border-amber-200/60 px-3 py-1.5 rounded-md">
+                <IndianRupee className="h-3.5 w-3.5 text-amber-700" />
+                <span className="font-medium text-amber-900">
+                  Target Budget: ₹{rfq.targetBudget.toLocaleString("en-IN")}
+                </span>
+              </div>
+            ) : null}
+
             {activeRfqId === rfq.id ? (
               <form onSubmit={(e) => handleSendQuote(e, rfq.id)} className="space-y-3 pt-2">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-slate-700">
-                    Your Total Bid Amount in ₹ (Excl. 18% GST)
-                  </label>
-                  <Input
-                    required
-                    type="number"
-                    placeholder="e.g. 275000"
-                    value={quoteAmount}
-                    onChange={(e) => setQuoteAmount(e.target.value)}
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-slate-700">
+                      Base Bid Amount in ₹ *
+                    </label>
+                    <Input
+                      required
+                      type="number"
+                      placeholder="e.g. 275000"
+                      value={quoteAmount}
+                      onChange={(e) => setQuoteAmount(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-slate-700">
+                      GST Rate Applicable
+                    </label>
+                    <select
+                      value={gstRate}
+                      onChange={(e) => setGstRate(Number(e.target.value))}
+                      className="w-full h-10 rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 shadow-sm outline-none focus:border-orange-500"
+                    >
+                      <option value={0}>0% (Exempted)</option>
+                      <option value={5}>5% (Concessional)</option>
+                      <option value={12}>12% (Standard)</option>
+                      <option value={18}>18% (Standard B2B)</option>
+                      <option value={28}>28% (Luxury / Specific)</option>
+                    </select>
+                  </div>
                 </div>
+
+                {/* GST Math Breakdown Card */}
+                {baseNum > 0 && (
+                  <div className="rounded-lg bg-orange-50/60 border border-orange-200/80 p-3 text-xs space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-orange-800 font-semibold mb-1">
+                      <Calculator className="h-3.5 w-3.5" />
+                      <span>GST Calculation Summary</span>
+                    </div>
+                    <div className="flex justify-between text-slate-600">
+                      <span>Base Quotation:</span>
+                      <span className="font-medium text-slate-900">₹{baseNum.toLocaleString("en-IN")}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-600">
+                      <span>Applicable GST ({gstRate}%):</span>
+                      <span className="font-medium text-slate-900">+₹{gstNum.toLocaleString("en-IN", { maximumFractionDigits: 2 })}</span>
+                    </div>
+                    <div className="flex justify-between text-orange-950 font-bold border-t border-orange-200/70 pt-1">
+                      <span>Total Invoice Amount:</span>
+                      <span className="text-sm text-orange-700">₹{totalNum.toLocaleString("en-IN", { maximumFractionDigits: 2 })}</span>
+                    </div>
+                  </div>
+                )}
+
                 <div className="space-y-1">
                   <label className="text-xs font-semibold text-slate-700">Commercial Terms &amp; Dispatch</label>
                   <textarea
                     rows={2}
-                    className="w-full text-xs p-2 border rounded-lg border-slate-300 outline-none"
-                    placeholder="Delivery timeline, payment terms, quality certifications..."
+                    className="w-full text-xs p-2 border rounded-lg border-slate-300 outline-none focus:border-orange-500"
+                    placeholder="Delivery timeline, payment terms (e.g. 50% advance), quality certifications..."
                     value={terms}
                     onChange={(e) => setTerms(e.target.value)}
                   />

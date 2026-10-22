@@ -1,15 +1,22 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect, Suspense } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { SvgIcon } from "@/components/preview/SvgIcon";
 
-export default function PostRequirementPage() {
+function PostRequirementContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const itemParam = searchParams.get("item") || "";
+  const supplierParam = searchParams.get("supplier") || "";
+
   const [step, setStep] = useState(1);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
   const [formData, setFormData] = useState({
-    product: "",
+    product: itemParam || "",
     category: "Textiles",
     quantity: "500",
     unit: "Pieces",
@@ -17,17 +24,79 @@ export default function PostRequirementPage() {
     city: "New Delhi",
     pincode: "110020",
     state: "Delhi",
-    notes: "",
+    notes: supplierParam ? `RFQ addressed to preferred supplier: ${supplierParam}` : "",
   });
+
+  useEffect(() => {
+    if (itemParam && !formData.product) {
+      setFormData((prev) => ({ ...prev, product: itemParam }));
+    }
+    if (supplierParam && !formData.notes.includes(supplierParam)) {
+      setFormData((prev) => ({
+        ...prev,
+        notes: prev.notes ? `${prev.notes}\nPreferred Supplier: ${supplierParam}` : `Preferred Supplier: ${supplierParam}`,
+      }));
+    }
+  }, [itemParam, supplierParam]);
 
   const steps = ["Requirement", "Quantity & Budget", "Delivery", "Review"];
 
-  function handleNext(e: React.FormEvent) {
+  async function handleNext(e: React.FormEvent) {
     e.preventDefault();
     if (step < 4) {
       setStep(step + 1);
     } else {
-      router.push("/rfq/leads");
+      setIsSubmitting(true);
+      setError(null);
+
+      // Determine category slug & name mapping
+      const categoryMap: Record<string, { slug: string; name: string }> = {
+        Textiles: { slug: "textiles-fabrics-apparel", name: "Textiles, Fabrics & Apparel" },
+        Machinery: { slug: "industrial-machinery-tools", name: "Industrial Machinery & Tools" },
+        Electronics: { slug: "electrical-electronics", name: "Electrical & Electronics" },
+        Furniture: { slug: "commercial-furniture", name: "Commercial Furniture" },
+        Agriculture: { slug: "agriculture-grains", name: "Agriculture & Grains" },
+        "Professional Services": { slug: "commercial-industrial-services", name: "Commercial & Industrial Services" },
+      };
+
+      const mappedCat = categoryMap[formData.category] || {
+        slug: formData.category.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+        name: formData.category,
+      };
+
+      try {
+        const payload = {
+          title: formData.product || "Commercial Procurement Requirement",
+          categorySlug: mappedCat.slug,
+          categoryName: mappedCat.name,
+          description:
+            formData.notes.trim() ||
+            `Procurement requirement for ${formData.quantity} ${formData.unit} of ${formData.product || "goods"}. Delivery required at ${formData.city}, ${formData.state} (${formData.pincode}).`,
+          quantity: Number(formData.quantity) || 1,
+          unit: formData.unit,
+          targetBudget: formData.targetBudget ? Number(formData.targetBudget) : undefined,
+          deliveryPincode: formData.pincode || "110001",
+          deliveryCity: formData.city || "New Delhi",
+          deliveryState: formData.state || "Delhi",
+        };
+
+        const res = await fetch("/api/rfq", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          throw new Error(data.error?.message || "Failed to post requirement");
+        }
+
+        router.push("/rfq/leads");
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "Failed to post requirement. Please try again.");
+      } finally {
+        setIsSubmitting(false);
+      }
     }
   }
 
@@ -190,30 +259,57 @@ export default function PostRequirementPage() {
               </div>
             )}
 
+            {error && (
+              <div style={{ marginTop: 16, padding: "10px 14px", borderRadius: 8, background: "#fef2f2", color: "#b91c1c", fontSize: 13, border: "1px solid #fecaca" }}>
+                {error}
+              </div>
+            )}
+
             <div className="wizard-actions">
               {step > 1 ? (
                 <button
                   type="button"
                   className="btn outline"
                   onClick={() => setStep(step - 1)}
+                  disabled={isSubmitting}
                 >
                   Back
                 </button>
               ) : (
                 <Link href="/">
-                  <button type="button" className="btn ghost">
+                  <button type="button" className="btn ghost" disabled={isSubmitting}>
                     Cancel
                   </button>
                 </Link>
               )}
 
-              <button type="submit" className="btn primary">
-                {step === 4 ? "Submit Requirement" : "Continue"} <SvgIcon name="right" size="sm" />
+              <button type="submit" className="btn primary" disabled={isSubmitting}>
+                {isSubmitting ? (
+                  "Submitting RFQ..."
+                ) : (
+                  <>
+                    {step === 4 ? "Submit Requirement" : "Continue"} <SvgIcon name="right" size="sm" />
+                  </>
+                )}
               </button>
             </div>
           </form>
         </div>
       </div>
     </div>
+  );
+}
+
+export default function PostRequirementPage() {
+  return (
+    <Suspense
+      fallback={
+        <div style={{ padding: "80px 0", textAlign: "center", color: "var(--muted)", fontSize: 14 }}>
+          Loading RFQ Wizard...
+        </div>
+      }
+    >
+      <PostRequirementContent />
+    </Suspense>
   );
 }
