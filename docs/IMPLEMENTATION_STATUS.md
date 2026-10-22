@@ -27,9 +27,9 @@ A comprehensive reconnaissance of the workspace `/Users/varshithkarri/Downloads/
 | **DevOps, CI/CD, Dev Environment** | **A11** | 🟢 COMPLETED | Next.js 16 + React 19 + TypeScript + Tailwind CSS setup; GitHub CI pipeline in place. |
 | **Design System & UI/UX** | **A2** | 🟢 COMPLETED | Orange/White/Green palette, Button/Input/Card/Badge primitives, responsive Header & Footer, Homepage hero & categories. |
 | **Authentication & Access Control** | **A3** | 🟢 COMPLETED | Mobile OTP verification system, HMAC-SHA256 session tokens, HTTP-only cookies, `/api/auth/otp/*` endpoints & login UI. |
-| **Listings, Categories & Search** | **A4** | 🟡 NEXT UP | Stage 4: Products vs Services CRUD, Indian states/districts seed data, full-text search API & category views. |
-| **Enquiries, RFQs & Quotations** | **A5** | ⚪ NOT STARTED | Planned Stage 5: Buy leads, requirement posting, quote builder. |
-| **Messaging & Notifications** | **A6** | ⚪ NOT STARTED | Planned Stage 5: Direct buyer-seller chat, SMS/WhatsApp/Email notifications. |
+| **Listings, Categories & Search** | **A4** | 🟢 COMPLETED | Pan-India State/UT seed data, B2B hierarchical categories, Product vs Service schemas, server-side contact shielding & search directory UI. |
+| **Enquiries, RFQs & Quotations** | **A5** | 🟡 NEXT UP | Stage 5: Buy requirement posting (RFQ), direct supplier enquiry modal, seller quotation builder. |
+| **Messaging & Notifications** | **A6** | 🟡 NEXT UP | Stage 5: Buyer-seller threaded conversation, messaging API, SMS/Email/WhatsApp notification handlers. |
 | **Admin, Verification & Moderation** | **A7** | ⚪ NOT STARTED | Planned Stage 6: Business verification, KYC, audit logs, moderation queue. |
 | **Monetization & Subscriptions** | **A8** | ⚪ NOT STARTED | Planned Stage 6: Tiered plans, featured listings, payment gateway (Razorpay). |
 | **WordPress Migration & SEO** | **A9** | ⚪ NOT STARTED | Planned Stage 7: Admin migration CLI/UI for merchantofindia.com, 301 redirects, JSON-LD. |
