@@ -1,37 +1,64 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { SvgIcon } from "@/components/preview/SvgIcon";
+import { BuyerSideNav } from "@/components/preview/BuyerSideNav";
+import type { BuyRequirementItem, QuotationItem } from "@/data/rfq/store";
+
+function formatINR(value: number): string {
+  return "₹" + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(value);
+}
+
+const QUOTE_STATUS_BADGES: Record<string, { cls: string; label: string }> = {
+  PENDING: { cls: "warning", label: "Pending" },
+  ACCEPTED: { cls: "verified", label: "Accepted" },
+  REJECTED: { cls: "danger", label: "Rejected" },
+};
 
 export default function BuyerDashboardPage() {
   const [activeTab, setActiveTab] = useState("Overview");
+  const [rfqs, setRfqs] = useState<BuyRequirementItem[]>([]);
+  const [quotes, setQuotes] = useState<QuotationItem[]>([]);
 
-  const menu = [
-    { label: "Overview", icon: "home" },
-    { label: "My Requirements", icon: "file" },
-    { label: "Quotations", icon: "layers" },
-    { label: "Messages", icon: "message" },
-    { label: "Saved Listings", icon: "heart" },
-    { label: "Settings", icon: "settings" },
-  ];
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      fetch("/api/rfq").then((r) => r.json()),
+      fetch("/api/quotations").then((r) => r.json()),
+    ])
+      .then(([rfqRes, quoteRes]) => {
+        if (cancelled) return;
+        if (rfqRes?.success) setRfqs(rfqRes.data);
+        if (quoteRes?.success) setQuotes(quoteRes.data);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const pendingQuotesCount = useMemo(
+    () => quotes.filter((q) => q.status === "PENDING").length,
+    [quotes]
+  );
+  const activeRfqCount = useMemo(
+    () => rfqs.filter((r) => r.status === "OPEN" || r.status === "QUOTED").length,
+    [rfqs]
+  );
+
+  // Recent quotations joined to their requirement, for the comparison deep-link.
+  const recentQuotes = useMemo(() => {
+    return [...quotes]
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .slice(0, 4)
+      .map((q) => ({ quote: q, rfq: rfqs.find((r) => r.id === q.requirementId) }));
+  }, [quotes, rfqs]);
 
   return (
     <div className="dash">
       {/* Sidebar */}
-      <aside className="dash-sidebar">
-        <div className="side-eyebrow">Buyer Workspace</div>
-        {menu.map((item) => (
-          <button
-            key={item.label}
-            className={`side-item ${activeTab === item.label ? "active" : ""}`}
-            onClick={() => setActiveTab(item.label)}
-          >
-            <SvgIcon name={item.icon} size="sm" />
-            <span>{item.label}</span>
-          </button>
-        ))}
-      </aside>
+      <BuyerSideNav active={activeTab} quotesCount={pendingQuotesCount} onSelect={setActiveTab} />
 
       {/* Main Content Area */}
       <main className="dash-main">
@@ -56,8 +83,8 @@ export default function BuyerDashboardPage() {
                 <SvgIcon name="file" size="sm" />
               </div>
             </div>
-            <div className="stat-value">3</div>
-            <div className="stat-caption">Across 2 categories</div>
+            <div className="stat-value">{activeRfqCount}</div>
+            <div className="stat-caption">Receiving seller bids</div>
           </div>
 
           <div className="stat-card">
@@ -67,7 +94,7 @@ export default function BuyerDashboardPage() {
                 <SvgIcon name="layers" size="sm" />
               </div>
             </div>
-            <div className="stat-value">5</div>
+            <div className="stat-value">{pendingQuotesCount}</div>
             <div className="stat-caption">Awaiting your review</div>
           </div>
 
@@ -99,8 +126,8 @@ export default function BuyerDashboardPage() {
           <section className="panel">
             <div className="panel-head">
               <h3>Recent Seller Quotations</h3>
-              <Link href="/rfq/leads" className="text-link" style={{ fontSize: 12 }}>
-                View all leads
+              <Link href="/buyer/quotes" className="text-link" style={{ fontSize: 12 }}>
+                Compare quotations
               </Link>
             </div>
 
@@ -116,32 +143,41 @@ export default function BuyerDashboardPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr>
-                    <td>Bharat Fasteners Ltd.</td>
-                    <td>2,000 kg SS-304 Bolts</td>
-                    <td>₹2,90,000 + 18% GST</td>
-                    <td>
-                      <span className="badge warning">Pending</span>
-                    </td>
-                    <td>
-                      <Link href="/messages?with=Bharat%20Fasteners">
-                        <button className="btn outline sm">Negotiate</button>
-                      </Link>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>Southline Engineering</td>
-                    <td>3-Phase Industrial Motor</td>
-                    <td>₹44,000 Total</td>
-                    <td>
-                      <span className="badge verified">Accepted</span>
-                    </td>
-                    <td>
-                      <Link href="/messages?with=Southline%20Engineering">
-                        <button className="btn outline sm">Chat</button>
-                      </Link>
-                    </td>
-                  </tr>
+                  {recentQuotes.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} style={{ whiteSpace: "normal" }}>
+                        No quotations yet — browse{" "}
+                        <Link href="/rfq/leads" className="text-link">
+                          live requirements
+                        </Link>{" "}
+                        to invite bids.
+                      </td>
+                    </tr>
+                  ) : (
+                    recentQuotes.map(({ quote, rfq }) => {
+                      const badge = QUOTE_STATUS_BADGES[quote.status] || QUOTE_STATUS_BADGES.PENDING;
+                      return (
+                        <tr key={quote.id}>
+                          <td>{quote.sellerBusinessName}</td>
+                          <td>{rfq ? rfq.title : quote.requirementId}</td>
+                          <td>
+                            {formatINR(quote.quoteAmount)} + {quote.gstRate}% GST
+                          </td>
+                          <td>
+                            <span className={`badge ${badge.cls}`}>{badge.label}</span>
+                          </td>
+                          <td>
+                            <Link
+                              href={`/buyer/quotes?rfq=${quote.requirementId}&q=${quote.id}`}
+                              style={{ display: "inline-flex" }}
+                            >
+                              <button className="btn outline sm">Compare</button>
+                            </Link>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -166,7 +202,7 @@ export default function BuyerDashboardPage() {
               </div>
               <div>
                 <h4>Quotation received</h4>
-                <p>Deccan Paper Crafts sent a new quote.</p>
+                <p>Ludhiana Steel Traders sent a new bid for the SS-304 bolts.</p>
               </div>
             </div>
           </section>
