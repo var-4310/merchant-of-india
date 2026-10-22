@@ -30,6 +30,9 @@ jobs:
       - name: Run ESLint
         run: npm run lint
 
+      - name: Run Unit Tests
+        run: npx tsx tests/unit/suite.test.ts
+
       - name: Next.js Production Build
         run: npm run build
         env:

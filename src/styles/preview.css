@@ -30,7 +30,9 @@
  --radius:18px; --shadow:0 14px 44px rgba(16,37,56,.12);
  color-scheme:light;
 }
+[data-theme="dark"],
 html[data-theme="dark"] {
+ --navy:#122336; --navy-2:#20374a; --orange:#ff9933; --green:#138808;
  --ink:#ecf4fa; --text:#c5d3e0; --muted:#9cadbd; --surface:#152333; --page:#0b1623;
  --wash:#101e2c; --line:#2b3b4b; --hero-bg:#122333; --hero-bg2:#101b29;
  --soft-green:#163626; --accent-ink:#ffbc7a; --panel-shadow:0 14px 46px #0003;

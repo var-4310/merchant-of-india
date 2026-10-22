@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { SvgIcon } from "./SvgIcon";
@@ -50,6 +50,44 @@ function NavRow() {
 export function PreviewHeader() {
   const [mode, setMode] = useState<"buying" | "selling">("buying");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isDark, setIsDark] = useState(false);
+
+  useEffect(() => {
+    // Sync state after mount without violating react-hooks/set-state-in-effect
+    const frameId = requestAnimationFrame(() => {
+      try {
+        const currentTheme = document.documentElement.dataset.theme;
+        if (currentTheme) {
+          setIsDark(currentTheme === "dark");
+        } else {
+          const saved = localStorage.getItem("preview_theme");
+          if (saved) {
+            setIsDark(saved === "dark");
+            document.documentElement.dataset.theme = saved;
+          } else if (window.matchMedia("(prefers-color-scheme: dark)").matches) {
+            setIsDark(true);
+            document.documentElement.dataset.theme = "dark";
+          }
+        }
+      } catch {
+        // fallback silently
+      }
+    });
+
+    return () => cancelAnimationFrame(frameId);
+  }, []);
+
+  const toggleTheme = () => {
+    const nextDark = !isDark;
+    const nextTheme = nextDark ? "dark" : "light";
+    setIsDark(nextDark);
+    try {
+      document.documentElement.dataset.theme = nextTheme;
+      localStorage.setItem("preview_theme", nextTheme);
+    } catch {
+      // fallback silently
+    }
+  };
 
   const navLinks = [
     { href: "/products", label: "Products" },
@@ -124,6 +162,20 @@ export function PreviewHeader() {
               <SvgIcon name="globe" />
             </Link>
 
+            {/* Light / Dark Mode Toggle */}
+            <button
+              className="theme-toggle"
+              type="button"
+              data-action="theme"
+              aria-label={`Switch to ${isDark ? "light" : "dark"} mode`}
+              aria-pressed={isDark}
+              title={`Switch to ${isDark ? "light" : "dark"} mode`}
+              onClick={toggleTheme}
+            >
+              <SvgIcon name={isDark ? "sun" : "moon"} size="sm" />
+              <span className="theme-label">{isDark ? "Light" : "Dark"} mode</span>
+            </button>
+
             {/* Messages Inbox */}
             <Link
               href="/messages"
@@ -187,6 +239,21 @@ export function PreviewHeader() {
               <Link href="/admin" onClick={() => setMobileMenuOpen(false)}>
                 <button>Admin Console</button>
               </Link>
+              <button
+                type="button"
+                onClick={() => {
+                  toggleTheme();
+                }}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  width: "100%",
+                }}
+              >
+                <span>Theme: {isDark ? "Dark Mode" : "Light Mode"}</span>
+                <SvgIcon name={isDark ? "sun" : "moon"} size="sm" />
+              </button>
               <Link href="/auth/login" onClick={() => setMobileMenuOpen(false)}>
                 <button style={{ color: "var(--orange)", fontWeight: "bold" }}>Sign In / Register</button>
               </Link>
