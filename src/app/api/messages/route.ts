@@ -59,7 +59,8 @@ export async function POST(request: NextRequest) {
     const user = token ? verifySessionToken(token) : null;
 
     const body = await request.json();
-    let { conversationId, content, partner, item } = body;
+    const { content, partner, item } = body;
+    let { conversationId } = body;
 
     if (!content || !content.trim()) {
       return NextResponse.json(

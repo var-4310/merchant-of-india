@@ -68,28 +68,40 @@ function SearchContent() {
   const [activeQuery, setActiveQuery] = useState(urlQuery);
   const [selectedState, setSelectedState] = useState(urlState);
   const [selectedCategory, setSelectedCategory] = useState(urlCategory);
-  const [activeTab, setActiveTab] = useState<"ALL" | "PRODUCTS" | "SERVICES" | "SUPPLIERS">("ALL");
+  const [activeTab, setActiveTab] = useState<"ALL" | "PRODUCTS" | "SERVICES" | "SUPPLIERS">(
+    urlType === "PRODUCT"
+      ? "PRODUCTS"
+      : urlType === "SERVICE"
+      ? "SERVICES"
+      : urlType === "SUPPLIER"
+      ? "SUPPLIERS"
+      : "ALL"
+  );
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
 
-  // Sync state if URL params change externally
-  useEffect(() => {
+  // Sync state when URL params change without triggering setState in effects
+  const [prevParams, setPrevParams] = useState({ urlQuery, urlState, urlCategory, urlType });
+  if (
+    prevParams.urlQuery !== urlQuery ||
+    prevParams.urlState !== urlState ||
+    prevParams.urlCategory !== urlCategory ||
+    prevParams.urlType !== urlType
+  ) {
+    setPrevParams({ urlQuery, urlState, urlCategory, urlType });
     setSearchInput(urlQuery);
     setActiveQuery(urlQuery);
-  }, [urlQuery]);
-
-  useEffect(() => {
     setSelectedState(urlState);
-  }, [urlState]);
-
-  useEffect(() => {
     setSelectedCategory(urlCategory);
-  }, [urlCategory]);
-
-  useEffect(() => {
-    if (urlType === "PRODUCT") setActiveTab("PRODUCTS");
-    else if (urlType === "SERVICE") setActiveTab("SERVICES");
-    else if (urlType === "SUPPLIER") setActiveTab("SUPPLIERS");
-  }, [urlType]);
+    setActiveTab(
+      urlType === "PRODUCT"
+        ? "PRODUCTS"
+        : urlType === "SERVICE"
+        ? "SERVICES"
+        : urlType === "SUPPLIER"
+        ? "SUPPLIERS"
+        : "ALL"
+    );
+  }
 
   // Check auth session for server-side contact shielding
   useEffect(() => {

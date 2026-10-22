@@ -2,7 +2,7 @@ import assert from "node:assert";
 import { generateAndSendOtp, verifyOtpCode } from "../../src/lib/auth/otp";
 import { createSessionToken, verifySessionToken } from "../../src/lib/auth/session";
 import { runWordPressMigration } from "../../src/modules/migration/importer";
-import { IN_MEMORY_RFQS, IN_MEMORY_QUOTATIONS } from "../../src/data/rfq/store";
+import { IN_MEMORY_RFQS } from "../../src/data/rfq/store";
 
 async function runTestSuite() {
   console.log("=== AGENT A10: EXECUTING COMPREHENSIVE SUITE ===");

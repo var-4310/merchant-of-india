@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, Suspense } from "react";
+import React, { useState, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { SvgIcon } from "@/components/preview/SvgIcon";
@@ -15,7 +15,7 @@ function PostRequirementContent() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [formData, setFormData] = useState({
+  const [formData, setFormData] = useState(() => ({
     product: itemParam || "",
     category: "Textiles",
     quantity: "500",
@@ -25,19 +25,7 @@ function PostRequirementContent() {
     pincode: "110020",
     state: "Delhi",
     notes: supplierParam ? `RFQ addressed to preferred supplier: ${supplierParam}` : "",
-  });
-
-  useEffect(() => {
-    if (itemParam && !formData.product) {
-      setFormData((prev) => ({ ...prev, product: itemParam }));
-    }
-    if (supplierParam && !formData.notes.includes(supplierParam)) {
-      setFormData((prev) => ({
-        ...prev,
-        notes: prev.notes ? `${prev.notes}\nPreferred Supplier: ${supplierParam}` : `Preferred Supplier: ${supplierParam}`,
-      }));
-    }
-  }, [itemParam, supplierParam]);
+  }));
 
   const steps = ["Requirement", "Quantity & Budget", "Delivery", "Review"];
 

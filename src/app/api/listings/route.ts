@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { SEED_LISTINGS } from "@/data/listings";
-import { PREVIEW_PRODUCTS, PREVIEW_SUPPLIERS, PreviewProduct, PreviewSupplier } from "@/data/previewCatalog";
+import { PREVIEW_PRODUCTS, PREVIEW_SUPPLIERS } from "@/data/previewCatalog";
 import { verifySessionToken } from "@/lib/auth/session";
 
 // State code / name mapping for Indian states

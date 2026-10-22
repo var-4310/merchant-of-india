@@ -106,9 +106,28 @@ function MessagesContent() {
         if (!res.ok) return;
         const json = await res.json();
         if (json.success && Array.isArray(json.data) && json.data.length > 0) {
-          const transformed: Thread[] = json.data.map((t: any) => {
+          interface RawThreadMsg {
+            id?: string;
+            senderId?: string;
+            senderName?: string;
+            content?: string;
+            text?: string;
+            createdAt?: string;
+            time?: string;
+          }
+          interface RawApiThread {
+            id: string;
+            partner: string;
+            item?: string;
+            lastMsg?: string;
+            time?: string;
+            verified?: boolean;
+            messages?: RawThreadMsg[];
+          }
+
+          const transformed: Thread[] = (json.data as RawApiThread[]).map((t) => {
             const rawMsgs = Array.isArray(t.messages) ? t.messages : [];
-            const msgs: Message[] = rawMsgs.map((m: any) => {
+            const msgs: Message[] = rawMsgs.map((m) => {
               const isMine = m.senderId === "guest-user" || m.senderId === "me" || m.senderName?.toLowerCase().includes("buyer");
               return {
                 id: m.id,
@@ -132,22 +151,17 @@ function MessagesContent() {
           if (!isCancelled) {
             setThreads(transformed);
 
-            // Handle pre-selecting conversation when ?with=Supplier+Name is present
-            if (withParam) {
-              const needle = withParam.trim().toLowerCase();
-              const matched = transformed.find(
-                (tr) =>
-                  tr.partner.toLowerCase().includes(needle) ||
-                  needle.includes(tr.partner.toLowerCase())
-              );
-              if (matched) {
-                setActiveThreadId(matched.id);
-                return;
-              }
-            }
-
             if (transformed.length > 0) {
               setActiveThreadId((prev) => {
+                if (withParam) {
+                  const needle = withParam.trim().toLowerCase();
+                  const matched = transformed.find(
+                    (tr) =>
+                      tr.partner.toLowerCase().includes(needle) ||
+                      needle.includes(tr.partner.toLowerCase())
+                  );
+                  if (matched) return matched.id;
+                }
                 const stillExists = transformed.some((tr) => tr.id === prev);
                 return stillExists ? prev : transformed[0].id;
               });
@@ -164,33 +178,6 @@ function MessagesContent() {
     return () => {
       isCancelled = true;
     };
-  }, [withParam]);
-
-  // Handle ?with query param if threads were initialized before fetch
-  useEffect(() => {
-    if (!withParam || threads.length === 0) return;
-    const needle = withParam.trim().toLowerCase();
-    const matched = threads.find(
-      (t) =>
-        t.partner.toLowerCase().includes(needle) ||
-        needle.includes(t.partner.toLowerCase())
-    );
-    if (matched) {
-      setActiveThreadId(matched.id);
-    } else {
-      // Create temporary UI thread if not yet created on backend
-      const newThread: Thread = {
-        id: "th-direct-" + Date.now(),
-        partner: withParam.trim(),
-        item: "Direct Channel",
-        lastMsg: "New Conversation",
-        time: "Just now",
-        verified: true,
-        messages: [],
-      };
-      setThreads((prev) => [newThread, ...prev]);
-      setActiveThreadId(newThread.id);
-    }
   }, [withParam]);
 
   const currentThread = threads.find((t) => t.id === activeThreadId) || threads[0] || {
