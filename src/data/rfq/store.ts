@@ -57,6 +57,15 @@ export interface MessageItem {
   createdAt: string;
 }
 
+export interface ConversationThreadItem {
+  id: string;
+  partner: string;
+  item: string;
+  lastMsg: string;
+  time: string;
+  verified?: boolean;
+}
+
 // In-memory runtime stores for demo/development before Postgres sync
 export const IN_MEMORY_RFQS: BuyRequirementItem[] = [
   {
@@ -99,4 +108,89 @@ export const IN_MEMORY_QUOTATIONS: QuotationItem[] = [
 ];
 
 export const IN_MEMORY_ENQUIRIES: DirectEnquiryItem[] = [];
-export const IN_MEMORY_MESSAGES: MessageItem[] = [];
+
+export const IN_MEMORY_CONVERSATIONS: ConversationThreadItem[] = [
+  {
+    id: "th-1",
+    partner: "Acme Textiles Pvt. Ltd.",
+    item: "500 Cotton T-Shirts Plain",
+    lastMsg: "We can confirm dispatch within 5 working days at ₹125/piece + GST.",
+    time: "10:30 AM",
+    verified: true,
+  },
+  {
+    id: "th-2",
+    partner: "Southline Engineering",
+    item: "3-Phase Electric Motor",
+    lastMsg: "The technical specification sheet is attached for your review.",
+    time: "Yesterday",
+    verified: true,
+  },
+  {
+    id: "th-3",
+    partner: "Greenfield Agro Exports",
+    item: "500 kg Basmati Rice",
+    lastMsg: "Payment terms are 30% advance with Purchase Order.",
+    time: "2 days ago",
+    verified: true,
+  },
+  {
+    id: "th-4",
+    partner: "Bharat Fasteners & Alloys Ltd.",
+    item: "SS-304 Hex Head Bolts",
+    lastMsg: "Quotation sent for ₹3,42,200 total incl. 18% GST.",
+    time: "11:00 AM",
+    verified: true,
+  },
+];
+
+export const IN_MEMORY_MESSAGES: MessageItem[] = [
+  {
+    id: "msg-1",
+    conversationId: "th-1",
+    senderId: "supplier-acme",
+    senderName: "Acme Textiles Pvt. Ltd.",
+    content: "Hello! We saw your requirement for 500 cotton t-shirts.",
+    createdAt: "2026-10-21T10:15:00Z",
+  },
+  {
+    id: "msg-2",
+    conversationId: "th-1",
+    senderId: "guest-user",
+    senderName: "Verified Buyer",
+    content: "Hi, what would be the per-piece rate including 18% GST and shipping to Delhi?",
+    createdAt: "2026-10-21T10:20:00Z",
+  },
+  {
+    id: "msg-3",
+    conversationId: "th-1",
+    senderId: "supplier-acme",
+    senderName: "Acme Textiles Pvt. Ltd.",
+    content: "We can confirm dispatch within 5 working days at ₹125/piece + GST.",
+    createdAt: "2026-10-21T10:30:00Z",
+  },
+  {
+    id: "msg-4",
+    conversationId: "th-2",
+    senderId: "supplier-southline",
+    senderName: "Southline Engineering",
+    content: "The technical specification sheet is attached for your review.",
+    createdAt: "2026-10-20T14:00:00Z",
+  },
+  {
+    id: "msg-5",
+    conversationId: "th-3",
+    senderId: "supplier-greenfield",
+    senderName: "Greenfield Agro Exports",
+    content: "Payment terms are 30% advance with Purchase Order.",
+    createdAt: "2026-10-19T09:30:00Z",
+  },
+  {
+    id: "msg-6",
+    conversationId: "th-4",
+    senderId: "biz-bharat-fasteners",
+    senderName: "Bharat Fasteners & Alloys Ltd.",
+    content: "Quotation sent for ₹3,42,200 total incl. 18% GST.",
+    createdAt: "2026-10-21T11:00:00Z",
+  },
+];
