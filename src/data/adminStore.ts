@@ -17,7 +17,7 @@ export interface AdminVerificationApplication {
 export interface AdminAuditLog {
   id: string;
   timestamp: string;
-  action: "SELLER_VERIFY_APPROVED" | "SELLER_VERIFY_REJECTED" | "SELLER_APPLICATION_SUBMITTED" | "LISTING_APPROVED" | "SYSTEM_CONFIG";
+  action: "SELLER_VERIFY_APPROVED" | "SELLER_VERIFY_REJECTED" | "SELLER_APPLICATION_SUBMITTED" | "LISTING_APPROVED" | "SYSTEM_CONFIG" | "SELLER_CONTACT_UNLOCKED";
   entityType: "BusinessProfile" | "Listing" | "User" | "System";
   entityId: string;
   entityName: string;

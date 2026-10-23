@@ -120,23 +120,42 @@ test.describe("Merchant of India — Comprehensive E2E Journey", () => {
     await expect(page.locator("text=Valid GSTIN Format")).toBeVisible();
   });
 
-  test("6. Admin Verification Center & Audit Trail", async ({ page }) => {
+  test("6. Middleware Route Protection -> Redirects Unauthenticated Users to Login", async ({ page }) => {
+    // Direct attempt to access protected /buyer workspace must redirect to /auth/login?redirect=/buyer
+    await page.goto("/buyer");
+    await page.waitForURL(/\/auth\/login\?redirect=%2Fbuyer/);
+    await expect(page.locator("h1")).toContainText("Sign In / Register");
+
+    // Direct attempt to access /admin console without session must redirect to login
+    await page.goto("/admin");
+    await page.waitForURL(/\/auth\/login\?redirect=%2Fadmin/);
+    await expect(page.locator("h1")).toContainText("Sign In / Register");
+  });
+
+  test("7. Buyer Quotation Comparison Matrix & Admin Access with Valid Session", async ({ page }) => {
+    // Authenticate as Admin master user (+919800000001)
+    await page.goto("/auth/login");
+    await page.fill("input[placeholder='9876543210']", "9800000001"); // Admin master phone
+    await page.click("button[type='submit']");
+    await page.fill("input[placeholder='123456']", "123456");
+    await page.click("button[type='submit']");
+    await expect(page.locator("h1")).toContainText("Welcome to Merchant of India");
+
+    // Wait for the cookie redirect to settle
+    await page.waitForTimeout(1600);
+
+    // Now protected /buyer/quotes is fully accessible
+    await page.goto("/buyer/quotes");
+    await expect(page.locator("h1")).toContainText("Quotation Comparison Matrix");
+    await expect(page.locator("table.data-table").first()).toBeVisible();
+    await expect(page.locator(".badge.premium").first()).toBeVisible();
+
+    // Protected /admin console is also accessible for Admin role
     await page.goto("/admin");
     await expect(page.locator("h1")).toContainText("Merchant of India — Verification & Trust Control");
-
-    // Switch to Audit Log tab
     const auditTab = page.locator("button:has-text('System Activity & Audit Logs')");
     await auditTab.click();
     await expect(page.locator("text=Compliance & Operational Audit Trail")).toBeVisible();
-  });
-
-  test("7. Buyer Quotation Comparison Matrix with Best Value badge", async ({ page }) => {
-    await page.goto("/buyer/quotes");
-    await expect(page.locator("h1")).toContainText("Quotation Comparison Matrix");
-
-    // Check table headers and best value badge
-    await expect(page.locator("table.data-table").first()).toBeVisible();
-    await expect(page.locator(".badge.premium").first()).toBeVisible();
   });
 
   test("8. Real-time Threaded Messaging view", async ({ page }) => {

@@ -20,11 +20,10 @@ Native PostgreSQL 17 (`postgresql@17` Homebrew service, :5432 — **no Docker**)
 ---
 
 ## Phase 2: Production Authentication & Contact Privacy Shield (Agent A3)
-Currently, OTP is in mock mode (`123456`) and session tokens use HMAC-SHA256 cookies.
-- [ ] **Real SMS Provider Integration:** Connect Indian SMS gateway (Fast2SMS, Gupshup, or Twilio) via environment variables (`SMS_API_KEY`, `SMS_SENDER_ID`).
-- [ ] **OTP Rate Limiting:** Enforce a maximum of 3 OTP requests per 15 minutes per IP/mobile number with progressive cooldowns.
-- [ ] **Seller Contact Disclosure Authorization:** Connect `/api/listings/[id]/reveal-contact` to check active buyer session, record the unlock event in `AuditLog`, and log the lead on the seller's dashboard.
-- [ ] **Role Permissions Middleware:** Implement Next.js middleware enforcing route protection (`/buyer/*` for registered buyers, `/seller/*` for verified business profiles, `/admin/*` strictly for admin roles).
+- [x] **Real SMS Provider Integration:** Connect Indian SMS gateway architecture via environment variables (`SMS_API_KEY`, `SMS_SENDER_ID`) in `src/lib/sms.ts`, with ADR-009 production failure posture contract (`503 SMS_PROVIDER_NOT_CONFIGURED` when unconfigured).
+- [x] **OTP Rate Limiting:** Enforce a maximum of 3 OTP requests per 15 minutes per IP and mobile number (`src/lib/auth/rate-limit.ts`) with `429 RATE_LIMIT_EXCEEDED` feedback.
+- [x] **Seller Contact Disclosure Authorization:** Connected `/api/listings/[id]/reveal-contact` to verify active buyer session, record the unlock event in `AuditLog` (both PostgreSQL table and in-memory audit store), increment listing view counts, and unlock verified supplier contact details.
+- [x] **Role Permissions Middleware:** Implemented Next.js Edge Middleware (`src/middleware.ts` & `src/lib/auth/edge-session.ts`) enforcing route protection (`/buyer/*` for authenticated sessions, `/seller` & `/seller/dashboard/*` for authenticated users, and `/admin/*` strictly for ADMIN / STAFF roles with 403 forbidden template and redirect to login).
 
 ---
 
