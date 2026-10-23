@@ -22,32 +22,29 @@ export function SupplierCard({ supplier }: SupplierCardProps) {
         </div>
       </div>
 
-      <div className="supplier-body" style={{ marginTop: 14 }}>
-        <p className="supplier-description" style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.6, minHeight: 62 }}>
+      <div className="supplier-body">
+        <p className="supplier-description">
           {supplier.description}
         </p>
 
-        <div className="supplier-signals" style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 14, flexWrap: "wrap" }}>
-          {supplier.verified && (
-            <span className="badge verified">
-              <SvgIcon name="verified" size="sm" /> Verified
-            </span>
+        <div className="supplier-signals">
+          {supplier.verified ? (
+            <span className="badge verified">Verified business</span>
+          ) : (
+            <span className="badge neutral">Business listing</span>
           )}
-          <span className="badge neutral">
-            Est. {supplier.year}
-          </span>
-          <span className="badge info">
-            {supplier.response} response rate
+          <span className="rating">
+            <SvgIcon name="star" size="sm" /> {supplier.rating} ({supplier.reviews})
           </span>
         </div>
       </div>
 
       <div className="supplier-bottom">
-        <span className="rating">
-          <SvgIcon name="star" size="sm" /> {supplier.rating} ({supplier.reviews} reviews)
-        </span>
+        <span className="small muted">{supplier.response} response rate</span>
         <Link href={`/suppliers/${supplier.id}`}>
-          <button className="btn outline sm">View Profile</button>
+          <button className="btn outline sm">
+            View business <SvgIcon name="right" size="sm" />
+          </button>
         </Link>
       </div>
     </article>

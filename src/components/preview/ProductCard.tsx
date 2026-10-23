@@ -32,43 +32,56 @@ export function ProductCard({ product }: ProductCardProps) {
         <button
           className={`save-btn ${saved ? "saved" : ""}`}
           onClick={() => setSaved(!saved)}
-          aria-label={saved ? "Unsave item" : "Save item"}
+          aria-label={saved ? `Unsave ${product.title}` : `Save ${product.title}`}
+          title="Save listing"
         >
           <SvgIcon name="heart" size="sm" />
         </button>
-        {product.verified && (
-          <span className="badge verified">
-            <SvgIcon name="verified" size="sm" /> Verified
-          </span>
-        )}
       </div>
 
       <div className="product-body">
+        <div className="product-trust-line">
+          {product.verified ? (
+            <span className="badge verified">Verified business</span>
+          ) : (
+            <span className="badge neutral">Business listing</span>
+          )}
+          <span className="rating">
+            <SvgIcon name="star" size="sm" /> {product.rating} <span>({product.reviews})</span>
+          </span>
+        </div>
+
         <Link href={`/products/${product.id}`} style={{ textDecoration: "none" }}>
           <h3 title={product.title}>{product.title}</h3>
         </Link>
         <div className="product-price">
           {product.price}{" "}
-          <small>
-            / {product.unit} · {product.moq} MOQ
-          </small>
+          {product.price.includes("Request") ? null : (
+            <small>/ {product.unit}</small>
+          )}
         </div>
 
         <div className="product-meta">
           <span>
-            <SvgIcon name="map-pin" size="sm" /> {product.city}
+            Min. order: <strong>{product.moq}</strong>
           </span>
-          <span className="rating">
-            <SvgIcon name="star" size="sm" /> {product.rating} ({product.reviews})
+          <span>
+            <SvgIcon name="pin" size="sm" /> {product.city}
           </span>
         </div>
 
         <div className="product-foot">
-          <Link href={`/suppliers/${product.sid}`} style={{ fontSize: 11, color: "var(--muted)", textDecoration: "none", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 140 }}>
+          <Link
+            href={`/suppliers/${product.sid}`}
+            className="product-vendor"
+            title={product.supplier}
+          >
             {product.supplier}
           </Link>
           <Link href={`/products/${product.id}`}>
-            <button className="btn outline sm">Explore Details</button>
+            <button className="product-arrow" aria-label={`View ${product.title}`}>
+              <SvgIcon name="right" size="sm" />
+            </button>
           </Link>
         </div>
       </div>

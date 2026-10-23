@@ -118,44 +118,60 @@ export default function HomePage() {
           </div>
 
           {/* Hero Right Visual Stack */}
-          <div className="hero-visual">
-            <div className="visual-glow"></div>
-            {/* Float Main Showcase Card */}
-            <div className="float-card float-main">
-              <div className="visual-cover">
+          <div className="hero-display">
+            <div className="display-ring one"></div>
+            <div className="display-ring two"></div>
+            <div className="display-dots"></div>
+            <div className="display-label top-label">
+              MADE FOR THE WAY INDIA DOES BUSINESS <span>↗</span>
+            </div>
+
+            {/* Showcase Main Card */}
+            <div className="display-card showcase-card">
+              <div className="showcase-art">
+                <span className="art-sticker">
+                  <SvgIcon name="verified" size="sm" /> Verified
+                </span>
                 <Image
                   src={getPlaceholderImage("textiles")}
                   alt="Textiles showcase"
-                  width={266}
-                  height={157}
+                  width={318}
+                  height={288}
                   unoptimized
+                  style={{ width: "100%", height: "100%", objectFit: "cover" }}
                 />
               </div>
-              <h4>Premium Cotton Apparel</h4>
-              <p className="price">From ₹110 / piece</p>
-              <span className="badge verified" style={{ marginTop: 6 }}>
-                <SvgIcon name="verified" size="sm" /> Verified Mill
-              </span>
-            </div>
-
-            {/* Float Small Supplier Card */}
-            <div className="float-card float-small">
-              <div className="visual-avatar">
-                <div className="company-avatar" style={{ width: 44, height: 44, fontSize: 16 }}>
-                  AT
-                </div>
+              <div className="showcase-description">
                 <div>
-                  <h4 style={{ fontSize: 13 }}>Acme Textiles</h4>
-                  <small style={{ color: "var(--muted)" }}>Tiruppur, TN</small>
+                  <span className="showcase-overline">POPULAR IN TEXTILES</span>
+                  <strong>Premium cotton apparel</strong>
+                  <span>From manufacturers in Tamil Nadu</span>
+                </div>
+                <div className="showcase-up">
+                  <SvgIcon name="right" />
                 </div>
               </div>
             </div>
 
-            {/* Float Mini Trust Card */}
-            <div className="float-card float-mini">
-              <SvgIcon name="check" size="sm" />
-              <span>Direct Enquiries</span>
+            {/* Supplier Float Card */}
+            <div className="display-card supplier-float">
+              <div className="supplier-float-icon">
+                <SvgIcon name="briefcase" size="lg" />
+              </div>
+              <div>
+                <span className="showcase-overline">MEET YOUR NEXT SUPPLIER</span>
+                <strong>Business, meet opportunity.</strong>
+                <span>Explore verified profiles</span>
+              </div>
+              <SvgIcon name="right" size="sm" />
             </div>
+
+            {/* Small Float Badge */}
+            <div className="display-card small-float">
+              <SvgIcon name="check" size="sm" /> Direct business enquiries <span className="small-float-dot"></span>
+            </div>
+
+            <div className="display-label bottom-label">SEARCH &nbsp; / &nbsp; DISCOVER &nbsp; / &nbsp; CONNECT</div>
           </div>
         </div>
       </section>
@@ -207,6 +223,9 @@ export default function HomePage() {
                   <SvgIcon name={cat.icon} />
                 </span>
                 <strong>{cat.name}</strong>
+                <span className="category-arrow">
+                  <SvgIcon name="right" size="sm" />
+                </span>
               </button>
             ))}
           </div>
@@ -231,6 +250,18 @@ export default function HomePage() {
             {productsOnly.map((p) => (
               <ProductCard key={p.id} product={p} />
             ))}
+          </div>
+
+          <div className="browse-bar">
+            <div>
+              <SvgIcon name="sparkles" />{" "}
+              <span>From sourcing to discovery, find your next opportunity here.</span>
+            </div>
+            <Link href="/products">
+              <button className="btn outline">
+                Explore all products <SvgIcon name="right" size="sm" />
+              </button>
+            </Link>
           </div>
         </div>
       </section>
@@ -283,8 +314,9 @@ export default function HomePage() {
       <section className="section rfq-section">
         <div className="container">
           <div className="rfq-band">
+            <div className="rfq-decoration"></div>
             <div>
-              <div className="badge warning" style={{ marginBottom: 12 }}>
+              <div className="band-kicker">
                 <SvgIcon name="sparkles" size="sm" /> CAN&apos;T FIND YOUR EXACT MATCH?
               </div>
               <h2>
@@ -293,7 +325,7 @@ export default function HomePage() {
               <p>
                 Post a buying requirement in four easy steps and explore quotations in one place.
               </p>
-              <div style={{ display: "flex", gap: 16, marginTop: 18, fontSize: 13, color: "#6b7280" }}>
+              <div className="band-features">
                 <span>
                   <SvgIcon name="check" size="sm" /> Describe your need
                 </span>
@@ -304,7 +336,7 @@ export default function HomePage() {
             </div>
 
             <div className="mini-rfq">
-              <p className="small strong" style={{ marginBottom: 10 }}>
+              <p className="small strong">
                 Start with a product or service
               </p>
               <form onSubmit={handleMiniRfq} className="mini-rfq-form">
@@ -318,7 +350,7 @@ export default function HomePage() {
                   Post requirement <SvgIcon name="right" size="sm" />
                 </button>
               </form>
-              <p className="tiny muted" style={{ marginTop: 8 }}>
+              <p className="tiny muted">
                 No purchase or payment required. Direct supplier negotiations.
               </p>
             </div>
@@ -331,38 +363,38 @@ export default function HomePage() {
         <div className="container">
           <div className="seller-cta">
             <div>
-              <p className="eyebrow" style={{ color: "#ffba70" }}>
+              <p className="eyebrow">
                 FOR MANUFACTURERS, SELLERS &amp; EXPERTS
               </p>
               <h2>
                 Your next customer<br />
                 could be <em>right here.</em>
               </h2>
-              <p style={{ maxWidth: 460 }}>
+              <p>
                 Create a business presence, showcase your offerings, and be discovered by buyers across India.
               </p>
               <Link href="/seller">
-                <button className="btn primary" style={{ marginTop: 18 }}>
+                <button className="btn primary">
                   Explore selling <SvgIcon name="right" size="sm" />
                 </button>
               </Link>
             </div>
-            <div>
-              <div
-                style={{
-                  background: "#ffffff12",
-                  border: "1px solid #ffffff24",
-                  borderRadius: 16,
-                  padding: 24,
-                  minWidth: 260,
-                  textAlign: "center",
-                }}
-              >
-                <SvgIcon name="trending-up" size="lg" className="mx-auto" />
-                <h3 style={{ color: "#fff", marginTop: 10, fontSize: 16 }}>Verified Seller Badge</h3>
-                <p style={{ color: "#c5cedd", fontSize: 12, marginTop: 6 }}>
-                  Build credibility with GST &amp; MSME verification signals
-                </p>
+            <div className="seller-showcase">
+              <div className="seller-chart-head">
+                Your business at a glance <SvgIcon name="trend" />
+              </div>
+              <div className="seller-mini-card">
+                <span>
+                  <SvgIcon name="eye" size="sm" /> Profile visits
+                </span>
+                <strong>Discoverability</strong>
+                <div className="bars">
+                  <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+                </div>
+                <small>Illustrative preview</small>
+              </div>
+              <div className="seller-toast">
+                <SvgIcon name="verified" /> Reach interested buyers
               </div>
             </div>
           </div>
@@ -372,23 +404,25 @@ export default function HomePage() {
       {/* How It Works Steps */}
       <section className="section alt how-section">
         <div className="container">
-          <div className="section-head" style={{ textAlign: "center", display: "block" }}>
-            <div className="eyebrow">A SIMPLER WAY TO CONNECT</div>
-            <h2>Three steps to better business</h2>
-            <p>Designed to help you move from discovery to conversation.</p>
+          <div className="section-head">
+            <div>
+              <div className="eyebrow">A SIMPLER WAY TO CONNECT</div>
+              <h2>Three steps to better business</h2>
+              <p>Designed to help you move from discovery to conversation.</p>
+            </div>
           </div>
 
-          <div className="steps-grid" style={{ marginTop: 35 }}>
+          <div className="steps-grid">
             {[
               ["search", "Find what fits", "Explore the right products, services and suppliers across all Indian states."],
               ["file", "Share your requirement", "Enquire directly or post what you need with quantity and target budget."],
               ["message", "Make a connection", "Compare responses, receive GST quotes and continue direct conversation."],
             ].map(([ico, t, d], k) => (
               <div key={t} className="how-step">
-                <div className="how-icon">
-                  <span className="how-number">0{k + 1}</span>
+                <span className="step-no">0{k + 1}</span>
+                <span className="how-icon">
                   <SvgIcon name={ico} />
-                </div>
+                </span>
                 <h3>{t}</h3>
                 <p>{d}</p>
               </div>
