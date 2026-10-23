@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">
+  <rect width="192" height="192" rx="42" fill="#122336"/>
+  <!-- Tricolor Saffron band -->
+  <path d="M0 50 Q 96 65 192 50 L 192 72 Q 96 87 0 72 Z" fill="#ff9933" opacity="0.9"/>
+  <!-- Tricolor Green band -->
+  <path d="M0 120 Q 96 135 192 120 L 192 142 Q 96 157 0 142 Z" fill="#138808" opacity="0.9"/>
+  <!-- White Brandmark Letter M -->
+  <text x="96" y="118" font-family="Inter, -apple-system, sans-serif" font-weight="900" font-size="94" fill="#ffffff" text-anchor="middle" letter-spacing="-4">M</text>
+  <!-- Subtle gold accent dot -->
+  <circle cx="148" cy="46" r="8" fill="#ffb875"/>
+</svg>

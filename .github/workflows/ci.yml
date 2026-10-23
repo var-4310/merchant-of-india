@@ -38,3 +38,15 @@ jobs:
         env:
           DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/merchant_india?schema=public"
           AUTH_SECRET: "ci-secret-value-for-testing-purposes-min-32-chars"
+
+      - name: Install Playwright Browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E & Security Tests
+        run: |
+          npx next start -p 3000 &
+          npx wait-on http://localhost:3000
+          npm run test:e2e
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/merchant_india?schema=public"
+          AUTH_SECRET: "ci-secret-value-for-testing-purposes-min-32-chars"
